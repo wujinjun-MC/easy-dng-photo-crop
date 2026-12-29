@@ -23,6 +23,13 @@
     workDir: "",
     outputDir: "",
     mode: "physical",
+    dngSave: {
+      lossless_compression: true,
+      embed_fast_load_data: true,
+      jpeg_preview: "full",
+      hdr_enabled: true,
+      hdr_mode: "full",
+    },
     files: [],
     filteredFiles: [],
     currentIndex: -1,
@@ -71,6 +78,11 @@
     zoomReadout: document.getElementById("zoom-readout"),
     btnRefresh: document.getElementById("btn-refresh"),
     btnHelp: document.getElementById("btn-help"),
+    optLosslessComp: document.getElementById("opt-lossless-comp"),
+    optFastLoad: document.getElementById("opt-fast-load"),
+    optJpegPreview: document.getElementById("opt-jpeg-preview"),
+    optHdrMode: document.getElementById("opt-hdr-mode"),
+    btnSaveYaml: document.getElementById("btn-save-yaml"),
     fileCountLabel: document.getElementById("file-count-label"),
     fileFilter: document.getElementById("file-filter"),
     fileList: document.getElementById("file-list"),
@@ -617,6 +629,13 @@
     app.workDir = data.work_dir;
     app.outputDir = data.output_dir;
     app.mode = data.mode;
+    if (data.dng_save) {
+      app.dngSave = { ...app.dngSave, ...data.dng_save };
+      els.optLosslessComp.checked = !!app.dngSave.lossless_compression;
+      els.optFastLoad.checked = !!app.dngSave.embed_fast_load_data;
+      els.optJpegPreview.value = app.dngSave.jpeg_preview || "full";
+      els.optHdrMode.value = app.dngSave.hdr_enabled === false ? "off" : (app.dngSave.hdr_mode || "full");
+    }
     app.files = data.files || [];
 
     els.inputWorkDir.value = app.workDir;
@@ -626,7 +645,8 @@
     if (data.capabilities) {
       const c = data.capabilities;
       els.codecStatus.textContent =
-        `Codecs: imagecodecs=${c.imagecodecs ? "OK" : "NO"} · rawpy=${c.rawpy ? "OK" : "NO"}`;
+        `Adobe DNG Conv=${c.adobe_dng_converter ? "OK" : "Builtin"} · ` +
+        `imagecodecs=${c.imagecodecs ? "OK" : "NO"} · rawpy=${c.rawpy ? "OK" : "NO"}`;
     }
 
     renderFileList();
@@ -1021,6 +1041,42 @@
     const y = Math.max(0, Math.min(cy - h / 2, app.fullHeight - h));
     setCropRect({ x, y, width: w, height: h }, true);
   }
+
+  function readDngSaveOptionsFromUi() {
+    const hdrMode = els.optHdrMode.value;
+    return {
+      lossless_compression: !!els.optLosslessComp.checked,
+      embed_fast_load_data: !!els.optFastLoad.checked,
+      jpeg_preview: els.optJpegPreview.value,
+      hdr_enabled: hdrMode !== "off",
+      hdr_mode: hdrMode,
+    };
+  }
+
+  async function syncDngSaveOptions(persist = false) {
+    app.dngSave = { ...app.dngSave, ...readDngSaveOptionsFromUi() };
+    try {
+      const data = await apiJson("/api/config", {
+        method: "POST",
+        body: JSON.stringify({
+          dng_save: app.dngSave,
+          persist,
+        }),
+      });
+      if (persist && data.saved_config_path) {
+        const msg = `Saved YAML config to ${data.saved_config_path}`;
+        setStatus(msg);
+        showToast(msg, "success");
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  [els.optLosslessComp, els.optFastLoad, els.optJpegPreview, els.optHdrMode].forEach((el) => {
+    el.addEventListener("change", () => syncDngSaveOptions(false));
+  });
+  els.btnSaveYaml.addEventListener("click", () => syncDngSaveOptions(true));
 
   els.btnZoomIn.addEventListener("click", () => zoomBy(1.25));
   els.btnZoomOut.addEventListener("click", () => zoomBy(1 / 1.25));

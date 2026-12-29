@@ -9,8 +9,17 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
+from ..core.config import AppConfig, load_config, save_config
 from ..core.cropper import crop_dng, get_codec_capabilities, inspect_dng
-from ..core.models import CropMode, CropRect, CropResult, DngInfo
+from ..core.models import (
+    CropMode,
+    CropRect,
+    CropResult,
+    DngInfo,
+    DngSaveOptions,
+    HdrOutputMode,
+    JpegPreviewSize,
+)
 from ..core.naming import DEFAULT_CROP_SUBDIR, get_next_output_path, scan_dng_files
 from ..core.preview import PreviewCache
 from .canvas import CropCanvas
@@ -22,6 +31,18 @@ _ASPECT_PRESETS: list[tuple[str, float | None]] = [
     ("3:2", 3.0 / 2.0),
     ("4:3", 4.0 / 3.0),
     ("16:9", 16.0 / 9.0),
+]
+
+_JPEG_PREVIEW_LABELS: list[tuple[str, str]] = [
+    ("Full (完整大小)", JpegPreviewSize.FULL.value),
+    ("Medium (中等大小)", JpegPreviewSize.MEDIUM.value),
+    ("None (无)", JpegPreviewSize.NONE.value),
+]
+
+_HDR_MODE_LABELS: list[tuple[str, str]] = [
+    ("Full (完全)", HdrOutputMode.FULL.value),
+    ("Preserve (仅保留)", HdrOutputMode.PRESERVE.value),
+    ("Off (关闭)", HdrOutputMode.OFF.value),
 ]
 
 _SHORTCUT_HELP = """Keyboard Shortcuts
@@ -75,20 +96,30 @@ class DngCropApp:
         root: tk.Tk,
         work_dir: Path | None = None,
         output_dir: Path | None = None,
-        default_mode: CropMode = CropMode.PHYSICAL,
+        default_mode: CropMode | None = None,
+        app_config: AppConfig | None = None,
     ) -> None:
         self.root = root
         self.root.title("Easy DNG Crop — Lossless HDR Photo Cropper")
-        self.root.geometry("1320x840")
-        self.root.minsize(980, 640)
+        self.root.geometry("1360x860")
+        self.root.minsize(1000, 660)
         self.root.configure(bg="#14161a")
 
-        self.work_dir: Path = (work_dir or Path.cwd()).resolve()
-        self.custom_output_dir: bool = output_dir is not None
+        self.app_config: AppConfig = app_config if app_config is not None else load_config()
+        resolved_mode = default_mode if default_mode is not None else self.app_config.crop_mode
+
+        self.work_dir: Path = (
+            work_dir.resolve()
+            if work_dir is not None
+            else self.app_config.resolve_work_dir()
+        )
+        self.custom_output_dir: bool = output_dir is not None or Path(
+            self.app_config.output_dir
+        ).is_absolute()
         self.output_dir: Path = (
             output_dir.resolve()
             if output_dir is not None
-            else (self.work_dir / DEFAULT_CROP_SUBDIR)
+            else self.app_config.resolve_output_dir(self.work_dir)
         )
 
         self.files: list[Path] = []
@@ -107,11 +138,31 @@ class DngCropApp:
         # Tk variables
         self.var_work_dir = tk.StringVar(value=str(self.work_dir))
         self.var_output_dir = tk.StringVar(value=str(self.output_dir))
-        self.var_mode = tk.StringVar(value=default_mode.value)
-        self.var_aspect = tk.StringVar(value="Free")
+        self.var_mode = tk.StringVar(value=resolved_mode.value)
+        initial_aspect = next(
+            (name for name, _ in _ASPECT_PRESETS if name.lower() == self.app_config.aspect_ratio.lower()),
+            "Free",
+        )
+        self.var_aspect = tk.StringVar(value=initial_aspect)
         self.var_zoom = tk.StringVar(value="Fit")
         self.var_status = tk.StringVar(value="Ready")
         self.var_next_name = tk.StringVar(value="Next output: —")
+
+        # DNG save option Tk variables (loaded from YAML config)
+        opts = self.app_config.dng_save
+        self.var_lossless_comp = tk.BooleanVar(value=opts.lossless_compression)
+        self.var_fast_load = tk.BooleanVar(value=opts.embed_fast_load_data)
+        initial_prev_label = next(
+            (lbl for lbl, val in _JPEG_PREVIEW_LABELS if val == opts.jpeg_preview.value),
+            _JPEG_PREVIEW_LABELS[0][0],
+        )
+        self.var_jpeg_preview = tk.StringVar(value=initial_prev_label)
+        eff_hdr = opts.effective_hdr_mode.value
+        initial_hdr_label = next(
+            (lbl for lbl, val in _HDR_MODE_LABELS if val == eff_hdr),
+            _HDR_MODE_LABELS[0][0],
+        )
+        self.var_hdr_mode = tk.StringVar(value=initial_hdr_label)
 
         self.var_x = tk.StringVar(value="0")
         self.var_y = tk.StringVar(value="0")
@@ -192,6 +243,13 @@ class DngCropApp:
             padding=(6, 3),
         )
         style.map("TRadiobutton", background=[("active", panel)])
+        style.configure(
+            "TCheckbutton",
+            background=panel,
+            foreground=fg,
+            padding=(4, 2),
+        )
+        style.map("TCheckbutton", background=[("active", panel)])
         style.configure(
             "TCombobox",
             fieldbackground=ctrl,
@@ -290,6 +348,46 @@ class DngCropApp:
             side="right",
             padx=(0, 6),
         )
+
+        # Row 3: DNG Save Options + YAML Config Persistence
+        save_row = ttk.Frame(top_bar, style="Panel.TFrame")
+        save_row.pack(side="top", fill="x", pady=(6, 0))
+
+        ttk.Label(save_row, text="DNG Save:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(
+            save_row,
+            text="无损压缩 (Lossless)",
+            variable=self.var_lossless_comp,
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            save_row,
+            text="快速载入数据 (Fast Load)",
+            variable=self.var_fast_load,
+        ).pack(side="left", padx=(0, 12))
+
+        ttk.Label(save_row, text="JPEG预览:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(
+            save_row,
+            textvariable=self.var_jpeg_preview,
+            values=[lbl for lbl, _ in _JPEG_PREVIEW_LABELS],
+            state="readonly",
+            width=16,
+        ).pack(side="left", padx=(0, 12))
+
+        ttk.Label(save_row, text="HDR:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Combobox(
+            save_row,
+            textvariable=self.var_hdr_mode,
+            values=[lbl for lbl, _ in _HDR_MODE_LABELS],
+            state="readonly",
+            width=15,
+        ).pack(side="left", padx=(0, 12))
+
+        ttk.Button(
+            save_row,
+            text="Save YAML Config",
+            command=self.save_yaml_config,
+        ).pack(side="right")
 
         # Main workspace split (sidebar + canvas)
         body = ttk.Frame(self.root, style="Root.TFrame")
@@ -428,9 +526,10 @@ class DngCropApp:
             font=("Segoe UI", 8),
         ).pack(side="left")
 
-        caps = get_codec_capabilities()
+        caps = get_codec_capabilities(self.app_config.dng_save.adobe_dng_converter_path)
         cap_text = (
-            f"Codecs: imagecodecs={'OK' if caps['imagecodecs'] else 'NO'} · "
+            f"Adobe DNG Conv={'OK' if caps['adobe_dng_converter'] else 'Builtin'} · "
+            f"imagecodecs={'OK' if caps['imagecodecs'] else 'NO'} · "
             f"rawpy={'OK' if caps['rawpy'] else 'NO'}"
         )
         ttk.Label(
@@ -835,6 +934,44 @@ class DngCropApp:
             return
         self.canvas.set_crop_rect(CropRect(x, y, w, h), emit=True, final=True)
 
+    def current_save_options(self) -> DngSaveOptions:
+        """Build DngSaveOptions from the current GUI controls."""
+        prev_label = self.var_jpeg_preview.get()
+        prev_val = next(
+            (val for lbl, val in _JPEG_PREVIEW_LABELS if lbl == prev_label),
+            JpegPreviewSize.FULL.value,
+        )
+        hdr_label = self.var_hdr_mode.get()
+        hdr_val = next(
+            (val for lbl, val in _HDR_MODE_LABELS if lbl == hdr_label),
+            HdrOutputMode.FULL.value,
+        )
+        hdr_mode = HdrOutputMode(hdr_val)
+        return DngSaveOptions(
+            lossless_compression=bool(self.var_lossless_comp.get()),
+            embed_fast_load_data=bool(self.var_fast_load.get()),
+            jpeg_preview=JpegPreviewSize(prev_val),
+            hdr_enabled=(hdr_mode != HdrOutputMode.OFF),
+            hdr_mode=hdr_mode,
+            hdr_max_value=self.app_config.dng_save.hdr_max_value,
+            backend=self.app_config.dng_save.backend,
+            adobe_dng_converter_path=self.app_config.dng_save.adobe_dng_converter_path,
+        )
+
+    def save_yaml_config(self) -> None:
+        """Persist current directories, mode, aspect, and DNG save options to config.yaml."""
+        self.app_config.work_dir = str(self.work_dir)
+        self.app_config.output_dir = (
+            DEFAULT_CROP_SUBDIR
+            if not self.custom_output_dir
+            else str(self.output_dir)
+        )
+        self.app_config.crop_mode = CropMode(self.var_mode.get())
+        self.app_config.aspect_ratio = self.var_aspect.get().lower()
+        self.app_config.dng_save = self.current_save_options()
+        saved_path = save_config(self.app_config)
+        self.var_status.set(f"Saved YAML config to: {saved_path}")
+
     def save_current_crop(self, advance_next: bool = False) -> None:
         if self._saving or self.current_info is None:
             return
@@ -844,6 +981,7 @@ class DngCropApp:
             return
 
         mode = CropMode(self.var_mode.get())
+        save_opts = self.current_save_options()
         info = self.current_info
         if mode == CropMode.PHYSICAL and not info.physical_crop_supported:
             use_meta = messagebox.askyesno(
@@ -870,6 +1008,7 @@ class DngCropApp:
                     crop_rect=rect,
                     output_dir=out_dir,
                     mode=mode,
+                    save_options=save_opts,
                 )
                 self._ui_queue.put(lambda: self._on_save_done(result, None, advance_next))
             except Exception as exc:
@@ -937,7 +1076,8 @@ class DngCropApp:
 def launch_gui(
     work_dir: Path | None = None,
     output_dir: Path | None = None,
-    default_mode: CropMode = CropMode.PHYSICAL,
+    default_mode: CropMode | None = None,
+    app_config: AppConfig | None = None,
 ) -> None:
     """Start the tkinter Easy DNG Crop desktop application."""
     _enable_windows_dpi_awareness()
@@ -947,5 +1087,6 @@ def launch_gui(
         work_dir=work_dir,
         output_dir=output_dir,
         default_mode=default_mode,
+        app_config=app_config,
     )
     root.mainloop()

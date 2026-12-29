@@ -447,6 +447,92 @@ def strip_xmp_crop_tags(xmp_bytes: bytes) -> bytes:
     return cleaned.encode("utf-8")
 
 
+_CRS_HDR_ATTR_RE = re.compile(
+    r'\s+crs:(?:HDREditMode|HDRMaxValue|SDRBrightness|SDRContrast|SDRClarity|'
+    r'SDRHighlights|SDRShadows|SDRWhites|SDRBlend|HasSettings|AlreadyApplied)="[^"]*"',
+    re.IGNORECASE,
+)
+
+
+def apply_xmp_hdr_settings(
+    xmp_bytes: bytes | None,
+    hdr_mode: str,
+    hdr_max_value: str = "+8.00",
+) -> bytes | None:
+    """Update or create XMP packet with Adobe Camera Raw HDR settings (e.g. HDR full).
+
+    Always strips stale crs:Crop* attributes while preserving existing hdrgm:*,
+    apple:*, and other XMP namespaces untouched.
+    """
+    if hdr_mode == "preserve":
+        return strip_xmp_crop_tags(xmp_bytes) if xmp_bytes is not None else None
+
+    if hdr_mode == "off":
+        if xmp_bytes is None:
+            return None
+        cleaned = strip_xmp_crop_tags(xmp_bytes).decode("utf-8", errors="ignore")
+        cleaned = re.sub(
+            r'crs:HDREditMode="[^"]*"',
+            'crs:HDREditMode="0"',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        return cleaned.encode("utf-8")
+
+    # hdr_mode == "full": inject standard Adobe Camera Raw HDR Full attributes
+    hdr_attrs = (
+        f' crs:Version="16.5"'
+        f' crs:ProcessVersion="15.4"'
+        f' crs:HDREditMode="1"'
+        f' crs:HDRMaxValue="{hdr_max_value}"'
+        f' crs:SDRBrightness="0"'
+        f' crs:SDRContrast="0"'
+        f' crs:SDRClarity="0"'
+        f' crs:SDRHighlights="0"'
+        f' crs:SDRShadows="0"'
+        f' crs:SDRWhites="0"'
+        f' crs:SDRBlend="0"'
+        f' crs:HasSettings="True"'
+        f' crs:HasCrop="False"'
+        f' crs:AlreadyApplied="False"'
+    )
+
+    if xmp_bytes is None:
+        packet = (
+            '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Easy DNG Crop">\n'
+            ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+            '  <rdf:Description rdf:about=""'
+            ' xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"'
+            f'{hdr_attrs}/>\n'
+            ' </rdf:RDF>\n'
+            '</x:xmpmeta>\n'
+            '<?xpacket end="w"?>'
+        )
+        return packet.encode("utf-8")
+
+    text = strip_xmp_crop_tags(xmp_bytes).decode("utf-8", errors="ignore")
+    text = _CRS_HDR_ATTR_RE.sub("", text)
+    # Remove duplicate crs:Version/ProcessVersion if we are rewriting them cleanly
+    text = re.sub(r'\s+crs:(?:Version|ProcessVersion)="[^"]*"', "", text)
+
+    match = re.search(r"<rdf:Description\b([^>]*?)(/?)>", text, flags=re.DOTALL)
+    if match:
+        attrs_existing = match.group(1)
+        closing = match.group(2)
+        ns_decl = (
+            ""
+            if "xmlns:crs=" in text
+            else ' xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"'
+        )
+        replacement = f"<rdf:Description{attrs_existing}{ns_decl}{hdr_attrs}{closing}>"
+        updated = text[: match.start()] + replacement + text[match.end() :]
+        return updated.encode("utf-8")
+
+    # Fallback: build clean packet if existing XMP lacked rdf:Description
+    return apply_xmp_hdr_settings(None, hdr_mode="full", hdr_max_value=hdr_max_value)
+
+
 def _extract_raw_preview_jpeg_bytes(ifd: TiffIfd, doc: TiffDocument) -> bytes | None:
     if ifd.jpeg_interchange_bytes is not None:
         return ifd.jpeg_interchange_bytes

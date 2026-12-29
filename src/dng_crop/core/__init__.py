@@ -1,7 +1,24 @@
-"""Core lossless DNG inspection, preview, and cropping engine."""
+"""Core lossless DNG inspection, preview, configuration, and cropping engine."""
 
+from .config import (
+    AppConfig,
+    DEFAULT_CONFIG_FILENAME,
+    detect_adobe_dng_converter,
+    find_default_config_path,
+    load_config,
+    save_config,
+)
 from .cropper import crop_dng, get_codec_capabilities, inspect_dng
-from .models import CropMode, CropRect, CropResult, DngInfo, HdrInfo
+from .models import (
+    CropMode,
+    CropRect,
+    CropResult,
+    DngInfo,
+    DngSaveOptions,
+    HdrInfo,
+    HdrOutputMode,
+    JpegPreviewSize,
+)
 from .naming import (
     DEFAULT_CROP_SUBDIR,
     get_next_output_path,
@@ -11,18 +28,27 @@ from .naming import (
 from .preview import PreviewCache, render_dng_preview
 
 __all__ = [
+    "AppConfig",
     "CropMode",
     "CropRect",
     "CropResult",
+    "DEFAULT_CONFIG_FILENAME",
     "DEFAULT_CROP_SUBDIR",
     "DngInfo",
+    "DngSaveOptions",
     "HdrInfo",
+    "HdrOutputMode",
+    "JpegPreviewSize",
     "PreviewCache",
     "crop_dng",
+    "detect_adobe_dng_converter",
+    "find_default_config_path",
     "get_codec_capabilities",
     "get_next_output_path",
     "inspect_dng",
+    "load_config",
     "render_dng_preview",
     "reserve_output_path",
+    "save_config",
     "scan_dng_files",
 ]

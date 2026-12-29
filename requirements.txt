@@ -3,6 +3,7 @@ pillow>=10.0.0
 numpy>=1.26.0
 opencv-python>=4.9.0
 flask>=3.0.0
+pyyaml>=6.0.0
 # Optional codecs for Lossless JPEG / JPEG-XL DNG physical crop & LibRaw preview
 imagecodecs>=2024.1.0
 rawpy>=0.20.0

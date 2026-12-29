@@ -126,6 +126,26 @@ input:focus, .select:focus {
   gap: 5px;
 }
 
+.save-opts-row {
+  padding-top: 2px;
+  border-top: 1px solid #222733;
+}
+
+.chk-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chk-label input[type="checkbox"] {
+  accent-color: var(--accent-bright);
+  cursor: pointer;
+}
+
 .spacer-left {
   margin-left: auto;
 }

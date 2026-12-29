@@ -68,6 +68,35 @@
           <button id="btn-help" class="btn btn-sm" title="Keyboard shortcuts (? / F1)">Shortcuts (?)</button>
         </div>
       </div>
+
+      <div class="topbar-row save-opts-row">
+        <span class="ctrl-label">DNG Save</span>
+        <label class="chk-label" title="Lossless JPEG / Deflate compression">
+          <input id="opt-lossless-comp" type="checkbox" checked /> 无损压缩 (Lossless)
+        </label>
+        <label class="chk-label" title="Embed Fast Load Data pyramid">
+          <input id="opt-fast-load" type="checkbox" checked /> 快速载入数据 (Fast Load)
+        </label>
+        <div class="control-group">
+          <span class="ctrl-label">JPEG预览</span>
+          <select id="opt-jpeg-preview" class="select">
+            <option value="full" selected>完整大小 (Full)</option>
+            <option value="medium">中等大小 (Medium)</option>
+            <option value="none">无 (None)</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <span class="ctrl-label">HDR</span>
+          <select id="opt-hdr-mode" class="select">
+            <option value="full" selected>完全 (Full)</option>
+            <option value="preserve">仅保留 (Preserve)</option>
+            <option value="off">关闭 (Off)</option>
+          </select>
+        </div>
+        <div class="control-group spacer-left">
+          <button id="btn-save-yaml" class="btn btn-sm" title="Persist current settings to config.yaml">Save YAML Config</button>
+        </div>
+      </div>
     </header>
 
     <!-- Main Workspace -->

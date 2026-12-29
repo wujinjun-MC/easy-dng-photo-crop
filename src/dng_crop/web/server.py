@@ -11,8 +11,9 @@ from typing import Any
 
 from flask import Flask, Response, jsonify, render_template, request
 
+from ..core.config import AppConfig, load_config, save_config
 from ..core.cropper import crop_dng, get_codec_capabilities, inspect_dng
-from ..core.models import CropMode, CropRect
+from ..core.models import CropMode, CropRect, DngSaveOptions
 from ..core.naming import DEFAULT_CROP_SUBDIR, get_next_output_path, scan_dng_files
 from ..core.preview import PreviewCache
 
@@ -25,6 +26,8 @@ class WebState:
     output_dir: Path
     custom_output_dir: bool
     mode: CropMode
+    dng_save: DngSaveOptions
+    app_config: AppConfig
     saved_counts: dict[str, int] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -59,6 +62,8 @@ def _serialize_state(state: WebState) -> dict[str, Any]:
         output_dir = state.output_dir
         custom_out = state.custom_output_dir
         mode = state.mode
+        dng_save = state.dng_save
+        config_path = str(state.app_config.config_path) if state.app_config.config_path else None
         counts = dict(state.saved_counts)
 
     files = scan_dng_files(work_dir, exclude_dir=output_dir)
@@ -81,7 +86,9 @@ def _serialize_state(state: WebState) -> dict[str, Any]:
         "output_dir": str(output_dir),
         "custom_output_dir": custom_out,
         "mode": mode.value,
-        "capabilities": get_codec_capabilities(),
+        "dng_save": dng_save.to_dict(),
+        "config_path": config_path,
+        "capabilities": get_codec_capabilities(dng_save.adobe_dng_converter_path),
         "files": file_entries,
     }
 
@@ -89,22 +96,31 @@ def _serialize_state(state: WebState) -> dict[str, Any]:
 def create_app(
     work_dir: Path | None = None,
     output_dir: Path | None = None,
-    default_mode: CropMode = CropMode.PHYSICAL,
+    default_mode: CropMode | None = None,
+    app_config: AppConfig | None = None,
 ) -> Flask:
     """Create and configure the Flask WebUI application."""
-    resolved_work = (work_dir or Path.cwd()).resolve()
-    custom_out = output_dir is not None
+    cfg = app_config if app_config is not None else load_config()
+    resolved_work = (
+        work_dir.resolve()
+        if work_dir is not None
+        else cfg.resolve_work_dir()
+    )
+    custom_out = output_dir is not None or Path(cfg.output_dir).is_absolute()
     resolved_out = (
         output_dir.resolve()
         if output_dir is not None
-        else (resolved_work / DEFAULT_CROP_SUBDIR)
+        else cfg.resolve_output_dir(resolved_work)
     )
+    resolved_mode = default_mode if default_mode is not None else cfg.crop_mode
 
     state = WebState(
         work_dir=resolved_work,
         output_dir=resolved_out,
         custom_output_dir=custom_out,
-        mode=default_mode,
+        mode=resolved_mode,
+        dng_save=cfg.dng_save,
+        app_config=cfg,
     )
     preview_cache = PreviewCache(max_items=16)
 
@@ -131,6 +147,8 @@ def create_app(
         new_work_str = payload.get("work_dir")
         new_out_str = payload.get("output_dir")
         new_mode_str = payload.get("mode")
+        new_dng_save = payload.get("dng_save")
+        persist_yaml = bool(payload.get("persist", False))
 
         with state.lock:
             if new_work_str is not None:
@@ -159,7 +177,27 @@ def create_app(
                 except ValueError:
                     return (jsonify({"error": f"Invalid crop mode: {new_mode_str}"}), 400)
 
-        return jsonify(_serialize_state(state))
+            if isinstance(new_dng_save, dict):
+                merged = state.dng_save.to_dict()
+                merged.update(new_dng_save)
+                state.dng_save = DngSaveOptions.from_dict(merged)
+
+            saved_yaml_path: str | None = None
+            if persist_yaml:
+                state.app_config.work_dir = str(state.work_dir)
+                state.app_config.output_dir = (
+                    DEFAULT_CROP_SUBDIR
+                    if not state.custom_output_dir
+                    else str(state.output_dir)
+                )
+                state.app_config.crop_mode = state.mode
+                state.app_config.dng_save = state.dng_save
+                saved_yaml_path = str(save_config(state.app_config))
+
+        resp_data = _serialize_state(state)
+        if saved_yaml_path is not None:
+            resp_data["saved_config_path"] = saved_yaml_path
+        return jsonify(resp_data)
 
     @app.get("/api/fs/list")
     def api_fs_list() -> tuple[Response, int] | Response:
@@ -171,7 +209,6 @@ def create_app(
             target = Path(raw_path).expanduser().resolve()
 
         if not target.is_dir():
-            # Walk up until an existing parent is found
             fallback = target
             while not fallback.is_dir() and fallback != fallback.parent:
                 fallback = fallback.parent
@@ -266,6 +303,7 @@ def create_app(
         filename = str(payload.get("filename", ""))
         rect_data = payload.get("rect")
         mode_str = payload.get("mode")
+        opts_override = payload.get("dng_save")
 
         if not isinstance(rect_data, dict):
             return (jsonify({"error": "Missing or invalid 'rect' payload."}), 400)
@@ -274,6 +312,12 @@ def create_app(
             work_dir = state.work_dir
             output_dir = state.output_dir
             default_mode_val = state.mode
+            save_opts = state.dng_save
+
+        if isinstance(opts_override, dict):
+            merged = save_opts.to_dict()
+            merged.update(opts_override)
+            save_opts = DngSaveOptions.from_dict(merged)
 
         file_path = _resolve_file_in_work_dir(work_dir, filename)
         if file_path is None:
@@ -291,6 +335,7 @@ def create_app(
                 crop_rect=rect,
                 output_dir=output_dir,
                 mode=mode,
+                save_options=save_opts,
             )
         except RuntimeError as exc:
             return (jsonify({"error": str(exc), "suggest_metadata": True}), 422)

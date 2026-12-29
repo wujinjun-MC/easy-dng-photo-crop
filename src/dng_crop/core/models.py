@@ -13,6 +13,118 @@ class CropMode(str, Enum):
     METADATA = "metadata"
 
 
+class JpegPreviewSize(str, Enum):
+    """Embedded JPEG preview size options for saved DNG files."""
+
+    NONE = "none"
+    MEDIUM = "medium"
+    FULL = "full"
+
+
+class HdrOutputMode(str, Enum):
+    """HDR handling options for saved DNG files."""
+
+    OFF = "off"
+    PRESERVE = "preserve"
+    FULL = "full"
+
+
+@dataclass(frozen=True)
+class DngSaveOptions:
+    """Configurable DNG save options matching Adobe DNG / Camera Raw settings."""
+
+    lossless_compression: bool = True
+    embed_fast_load_data: bool = True
+    jpeg_preview: JpegPreviewSize = JpegPreviewSize.FULL
+    hdr_enabled: bool = True
+    hdr_mode: HdrOutputMode = HdrOutputMode.FULL
+    hdr_max_value: str = "+8.00"
+    backend: str = "auto"  # "auto" | "adobe_dng_converter" | "builtin"
+    adobe_dng_converter_path: str | None = None
+
+    @property
+    def effective_hdr_mode(self) -> HdrOutputMode:
+        if not self.hdr_enabled:
+            return HdrOutputMode.OFF
+        return self.hdr_mode
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lossless_compression": self.lossless_compression,
+            "embed_fast_load_data": self.embed_fast_load_data,
+            "jpeg_preview": self.jpeg_preview.value,
+            "hdr_enabled": self.hdr_enabled,
+            "hdr_mode": self.hdr_mode.value,
+            "hdr_max_value": self.hdr_max_value,
+            "backend": self.backend,
+            "adobe_dng_converter_path": self.adobe_dng_converter_path,
+        }
+
+    def to_yaml_dict(self) -> dict[str, Any]:
+        return {
+            "lossless_compression": self.lossless_compression,
+            "embed_fast_load_data": self.embed_fast_load_data,
+            "jpeg_preview": self.jpeg_preview.value,
+            "hdr": {
+                "enabled": self.hdr_enabled,
+                "mode": self.hdr_mode.value,
+                "max_value": self.hdr_max_value,
+            },
+            "backend": self.backend,
+            "adobe_dng_converter_path": self.adobe_dng_converter_path,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> DngSaveOptions:
+        raw = data if isinstance(data, dict) else {}
+        hdr_block = raw.get("hdr") if isinstance(raw.get("hdr"), dict) else {}
+
+        lossless = bool(raw.get("lossless_compression", True))
+        fast_load = bool(raw.get("embed_fast_load_data", True))
+
+        prev_str = str(raw.get("jpeg_preview", JpegPreviewSize.FULL.value)).strip().lower()
+        try:
+            jpeg_preview = JpegPreviewSize(prev_str)
+        except ValueError:
+            jpeg_preview = JpegPreviewSize.FULL
+
+        if "hdr_enabled" in raw:
+            hdr_enabled = bool(raw["hdr_enabled"])
+        else:
+            hdr_enabled = bool(hdr_block.get("enabled", True))
+
+        hdr_mode_raw = raw.get("hdr_mode", hdr_block.get("mode", HdrOutputMode.FULL.value))
+        try:
+            hdr_mode = HdrOutputMode(str(hdr_mode_raw).strip().lower())
+        except ValueError:
+            hdr_mode = HdrOutputMode.FULL
+
+        if hdr_mode == HdrOutputMode.OFF:
+            hdr_enabled = False
+
+        hdr_max_value = str(
+            raw.get("hdr_max_value", hdr_block.get("max_value", "+8.00"))
+        ).strip() or "+8.00"
+
+        backend = str(raw.get("backend", "auto")).strip().lower()
+        if backend not in ("auto", "adobe_dng_converter", "builtin"):
+            backend = "auto"
+
+        adc_path = raw.get("adobe_dng_converter_path")
+        adc_str = str(adc_path).strip() if adc_path else None
+
+        return cls(
+            lossless_compression=lossless,
+            embed_fast_load_data=fast_load,
+            jpeg_preview=jpeg_preview,
+            hdr_enabled=hdr_enabled,
+            hdr_mode=hdr_mode,
+            hdr_max_value=hdr_max_value,
+            backend=backend,
+            adobe_dng_converter_path=adc_str,
+        )
+
+
 @dataclass(frozen=True)
 class CropRect:
     """Display-oriented crop rectangle in integer pixel coordinates."""

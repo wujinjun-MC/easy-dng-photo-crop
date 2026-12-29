@@ -6,9 +6,24 @@ import threading
 import webbrowser
 from pathlib import Path
 
+from .core.config import load_config
 from .core.cropper import crop_dng
-from .core.models import CropMode, CropRect
-from .core.naming import DEFAULT_CROP_SUBDIR
+from .core.models import (
+    CropMode,
+    CropRect,
+    DngSaveOptions,
+    HdrOutputMode,
+    JpegPreviewSize,
+)
+
+
+def _add_common_config_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--config",
+        dest="config_path",
+        default=None,
+        help="Path to YAML configuration file (defaults to ./config.yaml).",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -16,6 +31,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dng-crop",
         description="Easy lossless .dng photo cropping tool with HDR preservation.",
     )
+    _add_common_config_arg(parser)
     subparsers = parser.add_subparsers(dest="command")
 
     # GUI subcommand
@@ -23,23 +39,24 @@ def _build_parser() -> argparse.ArgumentParser:
         "gui",
         help="Launch Python desktop GUI (tkinter).",
     )
+    _add_common_config_arg(gui_parser)
     gui_parser.add_argument(
         "--dir",
         dest="work_dir",
         default=None,
-        help="Working directory containing .dng files (defaults to current directory).",
+        help="Working directory containing .dng files (overrides config.yaml).",
     )
     gui_parser.add_argument(
         "--output",
         dest="output_dir",
         default=None,
-        help="Output folder for cropped files (defaults to <work_dir>/crop).",
+        help="Output folder for cropped files (overrides config.yaml).",
     )
     gui_parser.add_argument(
         "--mode",
         choices=[CropMode.PHYSICAL.value, CropMode.METADATA.value],
-        default=CropMode.PHYSICAL.value,
-        help="Default lossless crop mode (default: physical).",
+        default=None,
+        help="Default lossless crop mode (overrides config.yaml).",
     )
 
     # WebUI subcommand
@@ -47,28 +64,29 @@ def _build_parser() -> argparse.ArgumentParser:
         "web",
         help="Launch local WebUI server (Flask + HTML5 Canvas).",
     )
+    _add_common_config_arg(web_parser)
     web_parser.add_argument(
         "--dir",
         dest="work_dir",
         default=None,
-        help="Working directory containing .dng files (defaults to current directory).",
+        help="Working directory containing .dng files (overrides config.yaml).",
     )
     web_parser.add_argument(
         "--output",
         dest="output_dir",
         default=None,
-        help="Output folder for cropped files (defaults to <work_dir>/crop).",
+        help="Output folder for cropped files (overrides config.yaml).",
     )
     web_parser.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="Host interface to bind (default: 127.0.0.1).",
+        default=None,
+        help="Host interface to bind (overrides config.yaml).",
     )
     web_parser.add_argument(
         "--port",
         type=int,
-        default=5000,
-        help="Port to bind (default: 5000).",
+        default=None,
+        help="Port to bind (overrides config.yaml).",
     )
     web_parser.add_argument(
         "--open",
@@ -79,8 +97,8 @@ def _build_parser() -> argparse.ArgumentParser:
     web_parser.add_argument(
         "--mode",
         choices=[CropMode.PHYSICAL.value, CropMode.METADATA.value],
-        default=CropMode.PHYSICAL.value,
-        help="Default lossless crop mode (default: physical).",
+        default=None,
+        help="Default lossless crop mode (overrides config.yaml).",
     )
 
     # Headless CLI crop subcommand
@@ -88,6 +106,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "crop",
         help="Crop a single .dng file from the command line.",
     )
+    _add_common_config_arg(crop_parser)
     crop_parser.add_argument("input_file", help="Path to input .dng file.")
     crop_parser.add_argument(
         "--box",
@@ -101,13 +120,41 @@ def _build_parser() -> argparse.ArgumentParser:
         "--output",
         dest="output_dir",
         default=None,
-        help="Output directory (defaults to <input_dir>/crop).",
+        help="Output directory (defaults to config output_dir relative to input file).",
     )
     crop_parser.add_argument(
         "--mode",
         choices=[CropMode.PHYSICAL.value, CropMode.METADATA.value],
-        default=CropMode.PHYSICAL.value,
-        help="Lossless crop mode (default: physical).",
+        default=None,
+        help="Lossless crop mode (overrides config.yaml).",
+    )
+    crop_parser.add_argument(
+        "--no-compress",
+        action="store_true",
+        help="Disable lossless compression (save uncompressed).",
+    )
+    crop_parser.add_argument(
+        "--no-fast-load",
+        action="store_true",
+        help="Disable embedding Fast Load Data.",
+    )
+    crop_parser.add_argument(
+        "--jpeg-preview",
+        choices=[e.value for e in JpegPreviewSize],
+        default=None,
+        help="Embedded JPEG preview size: none | medium | full.",
+    )
+    crop_parser.add_argument(
+        "--hdr",
+        choices=[e.value for e in HdrOutputMode],
+        default=None,
+        help="HDR output mode: full | preserve | off.",
+    )
+    crop_parser.add_argument(
+        "--backend",
+        choices=["auto", "adobe_dng_converter", "builtin"],
+        default=None,
+        help="DNG encoder backend: auto | adobe_dng_converter | builtin.",
     )
     return parser
 
@@ -117,47 +164,68 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     command = args.command or "gui"
 
+    cfg_path = Path(args.config_path) if getattr(args, "config_path", None) else None
+    app_config = load_config(cfg_path)
+
     if command == "gui":
         from .gui.app import launch_gui
 
-        work_dir = Path(args.work_dir).resolve() if getattr(args, "work_dir", None) else Path.cwd()
+        work_dir = (
+            Path(args.work_dir).resolve()
+            if getattr(args, "work_dir", None)
+            else app_config.resolve_work_dir()
+        )
         output_dir = (
             Path(args.output_dir).resolve()
             if getattr(args, "output_dir", None)
-            else work_dir / DEFAULT_CROP_SUBDIR
+            else app_config.resolve_output_dir(work_dir)
         )
-        mode = CropMode(getattr(args, "mode", CropMode.PHYSICAL.value))
+        mode = (
+            CropMode(args.mode)
+            if getattr(args, "mode", None)
+            else app_config.crop_mode
+        )
         launch_gui(
             work_dir=work_dir,
             output_dir=output_dir,
             default_mode=mode,
+            app_config=app_config,
         )
         return 0
 
     if command == "web":
         from .web.server import create_app
 
-        work_dir = Path(args.work_dir).resolve() if args.work_dir else Path.cwd()
+        work_dir = (
+            Path(args.work_dir).resolve()
+            if args.work_dir
+            else app_config.resolve_work_dir()
+        )
         output_dir = (
             Path(args.output_dir).resolve()
             if args.output_dir
-            else work_dir / DEFAULT_CROP_SUBDIR
+            else app_config.resolve_output_dir(work_dir)
         )
-        mode = CropMode(args.mode)
+        mode = CropMode(args.mode) if args.mode else app_config.crop_mode
+        host = args.host or app_config.web_host
+        port = args.port if args.port is not None else app_config.web_port
+
         app = create_app(
             work_dir=work_dir,
             output_dir=output_dir,
             default_mode=mode,
+            app_config=app_config,
         )
-        url = f"http://{args.host}:{args.port}/"
+        url = f"http://{host}:{port}/"
         print(f"Easy DNG Crop WebUI running at {url}")
+        print(f"  Config file: {app_config.config_path}")
         print(f"  Working dir: {work_dir}")
         print(f"  Output dir : {output_dir}")
         if args.open_browser:
             threading.Timer(0.8, lambda: webbrowser.open(url)).start()
         app.run(
-            host=args.host,
-            port=args.port,
+            host=host,
+            port=port,
             debug=False,
             threaded=True,
         )
@@ -168,8 +236,30 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = (
             Path(args.output_dir).resolve()
             if args.output_dir
-            else src.parent / DEFAULT_CROP_SUBDIR
+            else app_config.resolve_output_dir(src.parent)
         )
+        mode = CropMode(args.mode) if args.mode else app_config.crop_mode
+
+        base_opts = app_config.dng_save
+        hdr_mode = (
+            HdrOutputMode(args.hdr) if args.hdr else base_opts.hdr_mode
+        )
+        hdr_enabled = (hdr_mode != HdrOutputMode.OFF) if args.hdr else base_opts.hdr_enabled
+        save_opts = DngSaveOptions(
+            lossless_compression=False if args.no_compress else base_opts.lossless_compression,
+            embed_fast_load_data=False if args.no_fast_load else base_opts.embed_fast_load_data,
+            jpeg_preview=(
+                JpegPreviewSize(args.jpeg_preview)
+                if args.jpeg_preview
+                else base_opts.jpeg_preview
+            ),
+            hdr_enabled=hdr_enabled,
+            hdr_mode=hdr_mode,
+            hdr_max_value=base_opts.hdr_max_value,
+            backend=args.backend or base_opts.backend,
+            adobe_dng_converter_path=base_opts.adobe_dng_converter_path,
+        )
+
         rect = CropRect(
             x=args.box[0],
             y=args.box[1],
@@ -180,11 +270,15 @@ def main(argv: list[str] | None = None) -> int:
             input_path=src,
             crop_rect=rect,
             output_dir=out_dir,
-            mode=CropMode(args.mode),
+            mode=mode,
+            save_options=save_opts,
         )
-        print(f"Saved: {result.output_path} ({result.output_file_size:,} bytes, mode={result.mode_used.value})")
+        print(
+            f"Saved: {result.output_path} "
+            f"({result.output_file_size:,} bytes, mode={result.mode_used.value})"
+        )
         if result.preserved_hdr_features:
-            print("HDR preserved:", ", ".join(result.preserved_hdr_features))
+            print("Details:", ", ".join(result.preserved_hdr_features))
         for warn in result.warnings:
             print("Warning:", warn, file=sys.stderr)
         return 0

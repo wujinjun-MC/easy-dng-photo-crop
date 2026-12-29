@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import datetime
 import io
 import os
+import subprocess
+import tempfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -10,31 +13,47 @@ import numpy as np
 import tifffile
 from PIL import Image
 
+from .config import detect_adobe_dng_converter
 from .geometry import (
     align_raw_crop_for_cfa,
     compute_sensor_crop_rect,
     oriented_size,
     scale_rect_proportionally,
+    unoriented_rect_to_display_rect,
 )
 from .hdr_meta import (
     _extract_raw_preview_jpeg_bytes,
+    apply_xmp_hdr_settings,
     crop_jpeg_preserving_gainmap,
     detect_hdr_info,
     remap_opcode_list,
     remap_profile_gain_table_map,
     strip_xmp_crop_tags,
 )
-from .models import CropMode, CropRect, CropResult, DngInfo
+from .models import (
+    CropMode,
+    CropRect,
+    CropResult,
+    DngInfo,
+    DngSaveOptions,
+    HdrOutputMode,
+    JpegPreviewSize,
+)
 from .naming import reserve_output_path
 from .tiff_dng import (
     TAG_ACTIVE_AREA,
     TAG_BITS_PER_SAMPLE,
+    TAG_BLACK_LEVEL,
     TAG_BLACK_LEVEL_DELTA_H,
     TAG_BLACK_LEVEL_DELTA_V,
+    TAG_BLACK_LEVEL_REPEAT_DIM,
+    TAG_CACHE_VERSION,
+    TAG_CFA_PATTERN,
     TAG_CFA_REPEAT_PATTERN_DIM,
     TAG_COMPRESSION,
     TAG_DEFAULT_CROP_ORIGIN,
     TAG_DEFAULT_CROP_SIZE,
+    TAG_DEFAULT_SCALE,
     TAG_DEFAULT_USER_CROP,
     TAG_DNG_VERSION,
     TAG_IMAGE_LENGTH,
@@ -42,6 +61,7 @@ from .tiff_dng import (
     TAG_MASKED_AREAS,
     TAG_MODEL,
     TAG_NEW_RAW_IMAGE_DIGEST,
+    TAG_NEW_SUBFILE_TYPE,
     TAG_OPCODE_LIST_1,
     TAG_OPCODE_LIST_2,
     TAG_OPCODE_LIST_3,
@@ -49,20 +69,28 @@ from .tiff_dng import (
     TAG_PHOTOMETRIC,
     TAG_PLANAR_CONFIG,
     TAG_PREDICTOR,
+    TAG_PREVIEW_APP_NAME,
+    TAG_PREVIEW_APP_VERSION,
+    TAG_PREVIEW_COLOR_SPACE,
+    TAG_PREVIEW_DATE_TIME,
     TAG_PROFILE_GAIN_TABLE_MAP,
     TAG_RAW_IMAGE_DIGEST,
     TAG_ROWS_PER_STRIP,
     TAG_SAMPLE_FORMAT,
     TAG_SAMPLES_PER_PIXEL,
+    TAG_STRIP_BYTE_COUNTS,
+    TAG_STRIP_OFFSETS,
     TAG_TILE_BYTE_COUNTS,
     TAG_TILE_LENGTH,
     TAG_TILE_OFFSETS,
     TAG_TILE_WIDTH,
+    TAG_WHITE_LEVEL,
     TAG_XMP,
+    TYPE_ASCII,
+    TYPE_BYTE,
     TYPE_LONG,
     TYPE_RATIONAL,
     TYPE_SHORT,
-    TYPE_SRATIONAL,
     TYPE_UNDEFINED,
     TiffDocument,
     TiffIfd,
@@ -107,14 +135,61 @@ _SAMPLE_FORMAT_NAMES: dict[int, str] = {
     3: "float",
 }
 
+# Tags belonging to the Raw Image SubIFD when promoting IFD0-RAW into SubIFD[0]
+_RAW_SUBIFD_TAG_IDS: set[int] = {
+    TAG_NEW_SUBFILE_TYPE,
+    TAG_IMAGE_WIDTH,
+    TAG_IMAGE_LENGTH,
+    TAG_BITS_PER_SAMPLE,
+    TAG_COMPRESSION,
+    TAG_PHOTOMETRIC,
+    TAG_STRIP_OFFSETS,
+    TAG_SAMPLES_PER_PIXEL,
+    TAG_ROWS_PER_STRIP,
+    TAG_STRIP_BYTE_COUNTS,
+    TAG_PLANAR_CONFIG,
+    TAG_PREDICTOR,
+    TAG_TILE_WIDTH,
+    TAG_TILE_LENGTH,
+    TAG_TILE_OFFSETS,
+    TAG_TILE_BYTE_COUNTS,
+    TAG_SAMPLE_FORMAT,
+    TAG_CFA_REPEAT_PATTERN_DIM,
+    TAG_CFA_PATTERN,
+    50710,  # CFAPlaneColor
+    50711,  # CFALayout
+    50712,  # LinearizationTable
+    TAG_BLACK_LEVEL_REPEAT_DIM,
+    TAG_BLACK_LEVEL,
+    TAG_BLACK_LEVEL_DELTA_H,
+    TAG_BLACK_LEVEL_DELTA_V,
+    TAG_WHITE_LEVEL,
+    TAG_DEFAULT_SCALE,
+    TAG_DEFAULT_CROP_ORIGIN,
+    TAG_DEFAULT_CROP_SIZE,
+    50733,  # BayerGreenSplit
+    50738,  # AntiAliasStrength
+    50780,  # BestQualityScale
+    TAG_ACTIVE_AREA,
+    TAG_MASKED_AREAS,
+    TAG_OPCODE_LIST_1,
+    TAG_OPCODE_LIST_2,
+    TAG_OPCODE_LIST_3,
+    TAG_DEFAULT_USER_CROP,
+    TAG_PROFILE_GAIN_TABLE_MAP,
+}
 
-def get_codec_capabilities() -> dict[str, Any]:
-    """Report runtime availability of optional codecs for UI display."""
+
+def get_codec_capabilities(adobe_dng_converter_path: str | None = None) -> dict[str, Any]:
+    """Report runtime availability of optional codecs and Adobe DNG Converter."""
+    adc_path = detect_adobe_dng_converter(adobe_dng_converter_path)
     return {
         "imagecodecs": imagecodecs is not None,
         "rawpy": rawpy is not None,
         "ljpeg": bool(imagecodecs is not None and hasattr(imagecodecs, "ljpeg_decode")),
         "jpegxl": bool(imagecodecs is not None and hasattr(imagecodecs, "jpegxl_decode")),
+        "adobe_dng_converter": adc_path is not None,
+        "adobe_dng_converter_path": str(adc_path) if adc_path is not None else None,
     }
 
 
@@ -286,25 +361,90 @@ def _to_file_endian_bytes(arr: np.ndarray, endian: str) -> bytes:
     return np.ascontiguousarray(contiguous, dtype=target_dtype).tobytes()
 
 
-def _encode_lossless_strips(
+def _encode_tiled_ljpeg(
     cropped_arr: np.ndarray,
-    target_compression: int,
+    bitspersample: int,
+    tile_size: int = 256,
+) -> tuple[list[bytes], int, int] | None:
+    """Encode a 2D/3D uint8/uint16 raw array into 256x256 Lossless JPEG tiles."""
+    if imagecodecs is None or not hasattr(imagecodecs, "ljpeg_encode"):
+        return None
+    if cropped_arr.dtype not in (np.uint8, np.uint16):
+        return None
+    if cropped_arr.ndim == 3 and cropped_arr.shape[2] not in (1, 3, 4):
+        return None
+
+    h, w = cropped_arr.shape[:2]
+    tw = min(tile_size, max(16, ((w + 15) // 16) * 16))
+    tl = min(tile_size, max(16, ((h + 15) // 16) * 16))
+
+    # Quick bit-exact verification on first tile before encoding entire image
+    def make_tile(y0: int, x0: int) -> np.ndarray:
+        y1 = min(h, y0 + tl)
+        x1 = min(w, x0 + tw)
+        if cropped_arr.ndim == 2:
+            buf = np.zeros((tl, tw), dtype=cropped_arr.dtype)
+            buf[: y1 - y0, : x1 - x0] = cropped_arr[y0:y1, x0:x1]
+        else:
+            buf = np.zeros((tl, tw, cropped_arr.shape[2]), dtype=cropped_arr.dtype)
+            buf[: y1 - y0, : x1 - x0, :] = cropped_arr[y0:y1, x0:x1, :]
+        return buf
+
+    try:
+        first_tile = make_tile(0, 0)
+        enc0 = bytes(imagecodecs.ljpeg_encode(first_tile, bitspersample=bitspersample))
+        dec0 = imagecodecs.ljpeg_decode(enc0)
+        if dec0.shape != first_tile.shape or not np.array_equal(
+            dec0.astype(first_tile.dtype),
+            first_tile,
+        ):
+            return None
+
+        tiles: list[bytes] = []
+        for y0 in range(0, h, tl):
+            for x0 in range(0, w, tw):
+                if y0 == 0 and x0 == 0:
+                    tiles.append(enc0)
+                else:
+                    tile_buf = make_tile(y0, x0)
+                    tiles.append(
+                        bytes(imagecodecs.ljpeg_encode(tile_buf, bitspersample=bitspersample))
+                    )
+        return (tiles, tw, tl)
+    except Exception:
+        return None
+
+
+def _encode_lossless_payload(
+    cropped_arr: np.ndarray,
+    orig_compression: int,
     endian: str,
     photometric_code: int,
     bits_per_sample: tuple[int, ...],
-) -> tuple[list[bytes], int, int, int, list[str]]:
-    """Encode a cropped raw pixel array into lossless strips.
+    lossless_compression: bool,
+) -> tuple[list[bytes] | None, list[bytes] | None, int, int, int, int, int, list[str]]:
+    """Encode cropped raw pixels as strips or tiles honoring lossless_compression.
 
-    Returns (strip_chunks, rows_per_strip, final_compression, final_predictor, warnings).
+    Returns (strip_chunks, tile_chunks, rows_per_strip, tile_w, tile_h, comp, pred, warnings).
     """
     warnings: list[str] = []
     height = cropped_arr.shape[0]
     row_bytes = max(1, cropped_arr[0].nbytes)
     rows_per_strip = min(height, max(16, (256 * 1024) // row_bytes))
+    is_float = np.issubdtype(cropped_arr.dtype, np.floating)
 
-    # Try Lossless JPEG-XL if source used JPEG-XL and imagecodecs supports bit-exact roundtrip
+    # Uncompressed mode explicitly requested
+    if not lossless_compression:
+        strips = [
+            _to_file_endian_bytes(cropped_arr[y : y + rows_per_strip], endian)
+            for y in range(0, height, rows_per_strip)
+        ]
+        return (strips, None, rows_per_strip, 0, 0, 1, 1, warnings)
+
+    # Lossless compression enabled:
+    # 1. Preserve lossless JPEG-XL when source used JPEG-XL (52546)
     if (
-        target_compression == 52546
+        orig_compression == 52546
         and imagecodecs is not None
         and hasattr(imagecodecs, "jpegxl_encode")
         and cropped_arr.dtype in (np.uint8, np.uint16, np.float32)
@@ -320,66 +460,52 @@ def _encode_lossless_strips(
                 and decoded_check.dtype == cropped_arr.dtype
                 and np.array_equal(decoded_check, cropped_arr)
             ):
-                return ([bytes(encoded_jxl)], height, 52546, 1, warnings)
+                return ([bytes(encoded_jxl)], None, height, 0, 0, 52546, 1, warnings)
         except Exception:
             pass
-        # Lossless fallback to Deflate (8) for Linear/Float or Uncompressed (1) for CFA
-        fallback_comp = 1 if photometric_code == 32803 else 8
-        warnings.append(
-            "Re-encoded JPEG-XL raw stream using bit-exact "
-            f"{'Uncompressed' if fallback_comp == 1 else 'Deflate'} lossless encoding."
-        )
-        target_compression = fallback_comp
 
-    # Try Lossless JPEG (SOF3 / LJPEG) if source used compression 7
-    if target_compression == 7:
-        if (
-            imagecodecs is not None
-            and hasattr(imagecodecs, "ljpeg_encode")
-            and cropped_arr.dtype in (np.uint8, np.uint16)
-        ):
-            bitspersample = bits_per_sample[0] if bits_per_sample else 16
-            try:
-                encoded_lj = imagecodecs.ljpeg_encode(
-                    np.ascontiguousarray(cropped_arr),
-                    bitspersample=bitspersample,
-                )
-                decoded_check = imagecodecs.ljpeg_decode(encoded_lj)
-                if (
-                    decoded_check.shape == cropped_arr.shape
-                    and np.array_equal(decoded_check.astype(cropped_arr.dtype), cropped_arr)
-                ):
-                    return ([bytes(encoded_lj)], height, 7, 1, warnings)
-            except Exception:
-                pass
-        # Universal bit-exact lossless fallback
-        fallback_comp = 1 if photometric_code == 32803 else 8
-        warnings.append(
-            "Re-encoded Lossless JPEG raw stream using bit-exact "
-            f"{'Uncompressed' if fallback_comp == 1 else 'Deflate'} lossless encoding."
-        )
-        target_compression = fallback_comp
+    # 2. Float HDR (SampleFormat == 3): Deflate (Compression = 8) is standard & bit-exact
+    if is_float:
+        strips = [
+            zlib.compress(
+                _to_file_endian_bytes(cropped_arr[y : y + rows_per_strip], endian),
+                level=6,
+            )
+            for y in range(0, height, rows_per_strip)
+        ]
+        return (strips, None, rows_per_strip, 0, 0, 8, 1, warnings)
 
-    if target_compression in (8, 32946):
-        strips: list[bytes] = []
-        for y in range(0, height, rows_per_strip):
-            chunk = _to_file_endian_bytes(cropped_arr[y : y + rows_per_strip], endian)
-            strips.append(zlib.compress(chunk, level=6))
-        return (strips, rows_per_strip, 8, 1, warnings)
+    # 3. Integer CFA / Linear DNG: Tiled 256x256 Lossless JPEG (Compression = 7)
+    bps = bits_per_sample[0] if bits_per_sample else 16
+    tiled = _encode_tiled_ljpeg(cropped_arr, bitspersample=bps, tile_size=256)
+    if tiled is not None:
+        tiles, tw, tl = tiled
+        return (None, tiles, 0, tw, tl, 7, 1, warnings)
 
-    # Default: Uncompressed (1) — universally valid across all DNG 1.0–1.7 readers
-    strips = []
-    for y in range(0, height, rows_per_strip):
-        strips.append(_to_file_endian_bytes(cropped_arr[y : y + rows_per_strip], endian))
-    return (strips, rows_per_strip, 1, 1, warnings)
+    # 4. Fallback lossless Deflate (for Linear) or Uncompressed (for CFA)
+    if photometric_code != 32803:
+        strips = [
+            zlib.compress(
+                _to_file_endian_bytes(cropped_arr[y : y + rows_per_strip], endian),
+                level=6,
+            )
+            for y in range(0, height, rows_per_strip)
+        ]
+        return (strips, None, rows_per_strip, 0, 0, 8, 1, warnings)
+
+    strips = [
+        _to_file_endian_bytes(cropped_arr[y : y + rows_per_strip], endian)
+        for y in range(0, height, rows_per_strip)
+    ]
+    return (strips, None, rows_per_strip, 0, 0, 1, 1, warnings)
 
 
-def _crop_preview_ifds(
+def _crop_existing_preview_ifds(
     doc: TiffDocument,
     info: DngInfo,
     new_raw_rect: tuple[int, int, int, int],
 ) -> None:
-    """Proportionally crop embedded preview/thumbnail IFDs to match the new crop."""
+    """Proportionally crop existing embedded preview/thumbnail IFDs."""
     aa_top, aa_left, _, _ = info.active_area
     old_crop_x0 = aa_left + int(round(info.default_crop_origin[0]))
     old_crop_y0 = aa_top + int(round(info.default_crop_origin[1]))
@@ -407,8 +533,6 @@ def _crop_preview_ifds(
                     and old_crop_w != old_crop_h
                     and (pw > ph) != (old_crop_w > old_crop_h)
                 ):
-                    from .geometry import unoriented_rect_to_display_rect
-
                     disp_sub = unoriented_rect_to_display_rect(
                         rel_rect,
                         old_crop_w,
@@ -469,6 +593,296 @@ def _crop_preview_ifds(
                 prev_ifd.tile_chunks = None
             except Exception:
                 continue
+
+
+def _build_unoriented_preview_rgb(
+    doc: TiffDocument,
+    raw_ifd: TiffIfd,
+    cropped_arr: np.ndarray,
+    info: DngInfo,
+    new_origin: tuple[int, int],
+    new_crop_size: tuple[int, int],
+) -> Image.Image:
+    """Render an unoriented RGB PIL image matching the cropped sensor pixels."""
+    from .preview import _cfa_pattern_to_cv2_code, _tone_map_linear_rgb_to_srgb8
+    import cv2
+
+    ox, oy = new_origin
+    cw, ch = new_crop_size
+    sub = cropped_arr[oy : oy + ch, ox : ox + cw]
+    if sub.size == 0:
+        sub = cropped_arr
+
+    black_vals = numeric_list(raw_ifd.get_tag(TAG_BLACK_LEVEL), doc.endian)
+    white_vals = numeric_list(raw_ifd.get_tag(TAG_WHITE_LEVEL), doc.endian)
+    black_level = float(np.mean(black_vals)) if black_vals else 0.0
+    is_float = np.issubdtype(sub.dtype, np.floating)
+
+    if sub.ndim == 2 and info.photometric_code == 32803:
+        # Ensure even top-left for demosaic alignment
+        adj_y = (oy // 2) * 2
+        adj_x = (ox // 2) * 2
+        cfa_src = cropped_arr[adj_y : adj_y + ch, adj_x : adj_x + cw]
+        cfa_u16 = (
+            cfa_src
+            if cfa_src.dtype == np.uint16
+            else np.clip(cfa_src, 0, 65535).astype(np.uint16)
+        )
+        cfa_tag = raw_ifd.get_tag(TAG_CFA_PATTERN)
+        cv_code = _cfa_pattern_to_cv2_code(cfa_tag.raw_bytes if cfa_tag else None)
+        rgb_u16 = cv2.cvtColor(cfa_u16, cv_code)
+        rgb_f = np.maximum(rgb_u16.astype(np.float32) - black_level, 0.0)
+        white_level = (
+            float(white_vals[0])
+            if white_vals and white_vals[0] > black_level
+            else float(np.percentile(rgb_u16, 99.5) or 65535.0)
+        )
+        rgb_f = rgb_f / max(white_level - black_level, 1.0)
+        neutral = numeric_list(doc.ifd0.get_tag(50728), doc.endian) or numeric_list(
+            raw_ifd.get_tag(50728),
+            doc.endian,
+        )
+        if len(neutral) >= 3 and all(v > 1e-6 for v in neutral[:3]):
+            gains = np.array(
+                [1.0 / neutral[0], 1.0 / neutral[1], 1.0 / neutral[2]],
+                dtype=np.float32,
+            )
+            gains = gains / np.min(gains)
+            rgb_f = rgb_f * gains[None, None, :]
+        srgb8 = _tone_map_linear_rgb_to_srgb8(rgb_f, is_float_hdr=False)
+    elif sub.ndim == 2:
+        gray_f = sub.astype(np.float32)
+        if not is_float:
+            white_level = (
+                float(white_vals[0])
+                if white_vals and white_vals[0] > black_level
+                else float(np.max(gray_f) or 65535.0)
+            )
+            gray_f = np.maximum(gray_f - black_level, 0.0) / max(white_level - black_level, 1.0)
+        srgb8 = _tone_map_linear_rgb_to_srgb8(
+            np.stack([gray_f, gray_f, gray_f], axis=-1),
+            is_float_hdr=is_float,
+        )
+    else:
+        rgb_f = sub[..., :3].astype(np.float32)
+        if not is_float:
+            white_level = (
+                float(white_vals[0])
+                if white_vals and white_vals[0] > black_level
+                else float((1 << (info.bits_per_sample[0] if info.bits_per_sample else 16)) - 1)
+            )
+            rgb_f = np.maximum(rgb_f - black_level, 0.0) / max(white_level - black_level, 1.0)
+        srgb8 = _tone_map_linear_rgb_to_srgb8(rgb_f, is_float_hdr=is_float)
+
+    return Image.fromarray(srgb8, mode="RGB")
+
+
+def _make_jpeg_preview_subifd(
+    rgb_img: Image.Image,
+    max_edge: int | None,
+    endian: str,
+    quality: int = 90,
+) -> TiffIfd:
+    """Create a standard DNG JPEG preview SubIFD (NewSubfileType=1, Compression=7)."""
+    target = rgb_img
+    if max_edge is not None and max(rgb_img.width, rgb_img.height) > max_edge:
+        target = rgb_img.copy()
+        target.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    target.save(buf, format="JPEG", quality=quality)
+    jpeg_bytes = buf.getvalue()
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ifd = TiffIfd(offset=0, strip_chunks=[jpeg_bytes], dirty=True)
+    ifd.set_tag(TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, endian)
+    ifd.set_tag(TAG_IMAGE_WIDTH, TYPE_LONG, target.width, endian)
+    ifd.set_tag(TAG_IMAGE_LENGTH, TYPE_LONG, target.height, endian)
+    ifd.set_tag(TAG_BITS_PER_SAMPLE, TYPE_SHORT, (8, 8, 8), endian)
+    ifd.set_tag(TAG_COMPRESSION, TYPE_SHORT, 7, endian)
+    ifd.set_tag(TAG_PHOTOMETRIC, TYPE_SHORT, 6, endian)  # YCbCr
+    ifd.set_tag(TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 3, endian)
+    ifd.set_tag(TAG_ROWS_PER_STRIP, TYPE_LONG, target.height, endian)
+    ifd.set_tag(TAG_PLANAR_CONFIG, TYPE_SHORT, 1, endian)
+    ifd.set_tag(TAG_PREVIEW_APP_NAME, TYPE_ASCII, "Easy DNG Crop", endian)
+    ifd.set_tag(TAG_PREVIEW_APP_VERSION, TYPE_ASCII, "0.1.0", endian)
+    ifd.set_tag(TAG_PREVIEW_COLOR_SPACE, TYPE_LONG, 2, endian)  # sRGB
+    ifd.set_tag(TAG_PREVIEW_DATE_TIME, TYPE_ASCII, now_iso, endian)
+    return ifd
+
+
+def _make_fast_load_subifd(
+    rgb_img: Image.Image,
+    endian: str,
+    max_edge: int = 1024,
+) -> TiffIfd:
+    """Create a DNG LinearRaw reduced-resolution Fast Load SubIFD."""
+    target = rgb_img
+    if max(rgb_img.width, rgb_img.height) > max_edge:
+        target = rgb_img.copy()
+        target.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
+    # Convert sRGB 8-bit preview to 16-bit linear RGB for LinearRaw SubIFD
+    srgb = np.asarray(target, dtype=np.float32) / 255.0
+    linear = np.power(np.clip(srgb, 0.0, 1.0), 2.2)
+    linear_u16 = np.clip(np.round(linear * 65535.0), 0, 65535).astype(np.uint16)
+    compressed = zlib.compress(_to_file_endian_bytes(linear_u16, endian), level=6)
+
+    ifd = TiffIfd(offset=0, strip_chunks=[compressed], dirty=True)
+    ifd.set_tag(TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, endian)
+    ifd.set_tag(TAG_IMAGE_WIDTH, TYPE_LONG, target.width, endian)
+    ifd.set_tag(TAG_IMAGE_LENGTH, TYPE_LONG, target.height, endian)
+    ifd.set_tag(TAG_BITS_PER_SAMPLE, TYPE_SHORT, (16, 16, 16), endian)
+    ifd.set_tag(TAG_COMPRESSION, TYPE_SHORT, 8, endian)  # Deflate
+    ifd.set_tag(TAG_PREDICTOR, TYPE_SHORT, 1, endian)
+    ifd.set_tag(TAG_PHOTOMETRIC, TYPE_SHORT, 34892, endian)  # LinearRaw
+    ifd.set_tag(TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 3, endian)
+    ifd.set_tag(TAG_ROWS_PER_STRIP, TYPE_LONG, target.height, endian)
+    ifd.set_tag(TAG_PLANAR_CONFIG, TYPE_SHORT, 1, endian)
+    ifd.set_tag(TAG_PREVIEW_APP_NAME, TYPE_ASCII, "Easy DNG Crop", endian)
+    ifd.set_tag(TAG_PREVIEW_APP_VERSION, TYPE_ASCII, "0.1.0", endian)
+    return ifd
+
+
+def _promote_ifd0_raw_to_subifd(
+    doc: TiffDocument,
+    thumb_rgb: Image.Image,
+) -> TiffIfd:
+    """Promote an IFD0-only RAW DNG into standard IFD0 (thumbnail) + SubIFD[0] (RAW)."""
+    ifd0 = doc.ifd0
+    new_raw_ifd = TiffIfd(
+        offset=0,
+        strip_chunks=ifd0.strip_chunks,
+        tile_chunks=ifd0.tile_chunks,
+        dirty=True,
+    )
+    for tag_id in list(ifd0.tags.keys()):
+        if tag_id in _RAW_SUBIFD_TAG_IDS:
+            new_raw_ifd.tags[tag_id] = ifd0.tags.pop(tag_id)
+
+    thumb = thumb_rgb.copy()
+    thumb.thumbnail((256, 256), Image.Resampling.LANCZOS)
+    if thumb.mode != "RGB":
+        thumb = thumb.convert("RGB")
+    thumb_bytes = np.ascontiguousarray(np.asarray(thumb, dtype=np.uint8)).tobytes()
+
+    ifd0.strip_chunks = [thumb_bytes]
+    ifd0.tile_chunks = None
+    ifd0.jpeg_interchange_bytes = None
+    ifd0.set_tag(TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, doc.endian)
+    ifd0.set_tag(TAG_IMAGE_WIDTH, TYPE_LONG, thumb.width, doc.endian)
+    ifd0.set_tag(TAG_IMAGE_LENGTH, TYPE_LONG, thumb.height, doc.endian)
+    ifd0.set_tag(TAG_BITS_PER_SAMPLE, TYPE_SHORT, (8, 8, 8), doc.endian)
+    ifd0.set_tag(TAG_COMPRESSION, TYPE_SHORT, 1, doc.endian)
+    ifd0.set_tag(TAG_PHOTOMETRIC, TYPE_SHORT, 2, doc.endian)  # RGB
+    ifd0.set_tag(TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 3, doc.endian)
+    ifd0.set_tag(TAG_ROWS_PER_STRIP, TYPE_LONG, thumb.height, doc.endian)
+    ifd0.set_tag(TAG_PLANAR_CONFIG, TYPE_SHORT, 1, doc.endian)
+    ifd0.sub_ifds.insert(0, new_raw_ifd)
+    ifd0.dirty = True
+    return new_raw_ifd
+
+
+def _apply_builtin_preview_and_fast_load_options(
+    doc: TiffDocument,
+    raw_ifd: TiffIfd,
+    cropped_arr: np.ndarray,
+    info: DngInfo,
+    raw_rect: tuple[int, int, int, int],
+    new_origin: tuple[int, int],
+    new_crop_size: tuple[int, int],
+    save_options: DngSaveOptions,
+) -> list[str]:
+    """Apply jpeg_preview and embed_fast_load_data in the Built-in Python encoder."""
+    notes: list[str] = []
+    # Keep existing preview IFDs cropped first (preserves MPF GainMaps if present)
+    _crop_existing_preview_ifds(doc, info, raw_rect)
+
+    # Remove stale CacheVersion Fast Load SubIFDs before rebuilding if requested
+    doc.ifd0.sub_ifds = [
+        sub for sub in doc.ifd0.sub_ifds if sub.get_tag(TAG_CACHE_VERSION) is None
+    ]
+
+    need_subifd_previews = save_options.jpeg_preview != JpegPreviewSize.NONE
+    need_fast_load = save_options.embed_fast_load_data
+
+    # Strip medium/full JPEG preview SubIFDs when jpeg_preview == "none"
+    if not need_subifd_previews:
+        kept_subs: list[TiffIfd] = []
+        for sub in doc.ifd0.sub_ifds:
+            if sub is raw_ifd:
+                kept_subs.append(sub)
+                continue
+            subfile = int_list(sub.get_tag(TAG_NEW_SUBFILE_TYPE), doc.endian)
+            st = subfile[0] if subfile else 0
+            # Keep auxiliary (e.g. GainMap 0x10001); drop reduced-res JPEG preview SubIFDs
+            if (st & 0x10000) != 0:
+                kept_subs.append(sub)
+        doc.ifd0.sub_ifds = kept_subs
+        doc.ifd0.dirty = True
+        if not need_fast_load:
+            return notes
+
+    preview_rgb = _build_unoriented_preview_rgb(
+        doc=doc,
+        raw_ifd=raw_ifd,
+        cropped_arr=cropped_arr,
+        info=info,
+        new_origin=new_origin,
+        new_crop_size=new_crop_size,
+    )
+
+    # If RAW lived directly in IFD0, promote it to SubIFD[0] so SubIFDs work cleanly
+    if raw_ifd is doc.ifd0:
+        raw_ifd = _promote_ifd0_raw_to_subifd(doc, preview_rgb)
+
+    if need_subifd_previews:
+        # Remove old reduced-res JPEG SubIFDs (preserving Aux GainMap SubIFDs & IFD0 MPF)
+        preserved_subs: list[TiffIfd] = []
+        for sub in doc.ifd0.sub_ifds:
+            if sub is raw_ifd:
+                preserved_subs.append(sub)
+                continue
+            subfile = int_list(sub.get_tag(TAG_NEW_SUBFILE_TYPE), doc.endian)
+            st = subfile[0] if subfile else 0
+            if (st & 0x10000) != 0:
+                preserved_subs.append(sub)
+        doc.ifd0.sub_ifds = preserved_subs
+
+        # Medium preview (1024 px)
+        doc.ifd0.sub_ifds.append(
+            _make_jpeg_preview_subifd(
+                rgb_img=preview_rgb,
+                max_edge=1024,
+                endian=doc.endian,
+                quality=88,
+            )
+        )
+        if save_options.jpeg_preview == JpegPreviewSize.FULL:
+            doc.ifd0.sub_ifds.append(
+                _make_jpeg_preview_subifd(
+                    rgb_img=preview_rgb,
+                    max_edge=None,
+                    endian=doc.endian,
+                    quality=92,
+                )
+            )
+            notes.append("JPEG Preview: Full")
+        else:
+            notes.append("JPEG Preview: Medium")
+
+    if need_fast_load:
+        doc.ifd0.sub_ifds.append(
+            _make_fast_load_subifd(
+                rgb_img=preview_rgb,
+                endian=doc.endian,
+                max_edge=1024,
+            )
+        )
+        notes.append("Fast Load Data embedded")
+
+    doc.ifd0.dirty = True
+    return notes
 
 
 def _crop_aux_gainmap_ifds(
@@ -630,12 +1044,75 @@ def _write_bytes_to_reserved_path(reserved_path: Path, data: bytes) -> None:
         raise
 
 
+def _try_finalize_with_adobe_dng_converter(
+    intermediate_bytes: bytes,
+    info: DngInfo,
+    save_options: DngSaveOptions,
+) -> bytes | None:
+    """Optionally finalize a cropped DNG via Adobe DNG Converter CLI.
+
+    Produces official Adobe 2-comp Lossless JPEG compression (-c), official Fast Load
+    Data (-fl), official JPEG previews (-p0/-p1/-p2), and recomputed NewRawImageDigest.
+    Returns None if unavailable or if ADC cannot preserve HDR structure (triggers builtin fallback).
+    """
+    if save_options.backend == "builtin":
+        return None
+    adc_exe = detect_adobe_dng_converter(save_options.adobe_dng_converter_path)
+    if adc_exe is None:
+        return None
+    # Skip ADC when source has Float HDR or Aux GainMap SubIFD unless verified safe
+    if info.hdr_info.is_float_hdr or info.hdr_info.has_aux_gain_map_subifd:
+        return None
+
+    args: list[str] = [str(adc_exe)]
+    args.append("-c" if save_options.lossless_compression else "-u")
+    if save_options.embed_fast_load_data:
+        args.append("-fl")
+
+    if save_options.jpeg_preview == JpegPreviewSize.NONE:
+        args.append("-p0")
+    elif save_options.jpeg_preview == JpegPreviewSize.MEDIUM:
+        args.append("-p1")
+    else:
+        args.append("-p2")
+
+    with tempfile.TemporaryDirectory(prefix="dng_crop_adc_") as tmp:
+        tmp_dir = Path(tmp)
+        in_file = tmp_dir / "stage_in.dng"
+        out_name = "stage_out.dng"
+        out_file = tmp_dir / out_name
+        in_file.write_bytes(intermediate_bytes)
+
+        cmd = args + ["-d", str(tmp_dir), "-o", out_name, str(in_file)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=120,
+            )
+        except Exception:
+            return None
+
+        if proc.returncode != 0 or not out_file.is_file() or out_file.stat().st_size == 0:
+            return None
+
+        # Verify output is valid and kept HDR metadata
+        try:
+            out_info = inspect_dng(out_file)
+            if info.hdr_info.has_profile_gain_table_map and not out_info.hdr_info.has_profile_gain_table_map:
+                return None
+            return out_file.read_bytes()
+        except Exception:
+            return None
+
+
 def _execute_physical_crop(
     input_path: Path,
     info: DngInfo,
     clamped_display_rect: CropRect,
     raw_rect: tuple[int, int, int, int],
     output_dir: Path,
+    save_options: DngSaveOptions,
 ) -> CropResult:
     if not info.physical_crop_supported:
         raise RuntimeError(
@@ -662,44 +1139,24 @@ def _execute_physical_crop(
             raw_page = tif.pages[0]
         raw_arr = raw_page.asarray()
 
-    # Handle PlanarConfiguration == 2 (separate planes: shape (C, H, W))
     was_planar = False
-    if raw_arr.ndim == 3 and raw_arr.shape[0] == info.samples_per_pixel and raw_arr.shape[1] == info.raw_height:
+    if (
+        raw_arr.ndim == 3
+        and raw_arr.shape[0] == info.samples_per_pixel
+        and raw_arr.shape[1] == info.raw_height
+    ):
         raw_arr = np.moveaxis(raw_arr, 0, -1)
         was_planar = True
 
     cropped_arr = np.ascontiguousarray(raw_arr[sy0:sy1, sx0:sx1])
     new_raw_h, new_raw_w = cropped_arr.shape[:2]
 
-    # 2. Re-encode cropped raw pixels losslessly
-    strips, rows_per_strip, final_comp, final_pred, warnings = _encode_lossless_strips(
-        cropped_arr=cropped_arr,
-        target_compression=info.compression_code,
-        endian=doc.endian,
-        photometric_code=info.photometric_code,
-        bits_per_sample=info.bits_per_sample,
-    )
-
-    raw_ifd.strip_chunks = strips
-    raw_ifd.tile_chunks = None
-    for t_tag in (
-        TAG_TILE_WIDTH,
-        TAG_TILE_LENGTH,
-        TAG_TILE_OFFSETS,
-        TAG_TILE_BYTE_COUNTS,
-    ):
-        raw_ifd.remove_tag(t_tag)
-
+    # 2. Update DNG geometry tags & remove stale integrity digests
     raw_ifd.set_tag(TAG_IMAGE_WIDTH, TYPE_LONG, new_raw_w, doc.endian)
     raw_ifd.set_tag(TAG_IMAGE_LENGTH, TYPE_LONG, new_raw_h, doc.endian)
-    raw_ifd.set_tag(TAG_COMPRESSION, TYPE_SHORT, final_comp, doc.endian)
-    raw_ifd.set_tag(TAG_ROWS_PER_STRIP, TYPE_LONG, rows_per_strip, doc.endian)
-    if final_pred != 1 or raw_ifd.get_tag(TAG_PREDICTOR) is not None:
-        raw_ifd.set_tag(TAG_PREDICTOR, TYPE_SHORT, final_pred, doc.endian)
     if was_planar:
         raw_ifd.set_tag(TAG_PLANAR_CONFIG, TYPE_SHORT, 1, doc.endian)
 
-    # 3. Update DNG geometry tags
     raw_ifd.set_tag(TAG_ACTIVE_AREA, TYPE_LONG, (0, 0, new_raw_h, new_raw_w), doc.endian)
     raw_ifd.set_tag(
         TAG_DEFAULT_CROP_ORIGIN,
@@ -715,14 +1172,13 @@ def _execute_physical_crop(
     )
     raw_ifd.remove_tag(TAG_DEFAULT_USER_CROP)
     raw_ifd.remove_tag(TAG_MASKED_AREAS)
-    # Remove stale raw pixel MD5 digests so Adobe Camera Raw / Photoshop
-    # does not flag physically cropped pixels as "damaged".
     for digest_ifd in (raw_ifd, doc.ifd0):
         digest_ifd.remove_tag(TAG_RAW_IMAGE_DIGEST)
         digest_ifd.remove_tag(TAG_NEW_RAW_IMAGE_DIGEST)
     _slice_black_level_deltas(raw_ifd, doc.endian, info.active_area, slice_rect)
 
-    # 4. Preserve & remap HDR luminance metadata
+    # 3. Preserve & remap HDR luminance metadata
+    warnings: list[str] = []
     preserved_hdr: list[str] = []
     if info.hdr_info.is_float_hdr:
         preserved_hdr.append(
@@ -764,25 +1220,134 @@ def _execute_physical_crop(
 
     preserved_hdr.extend(_crop_aux_gainmap_ifds(doc, info, slice_rect))
 
-    # Strip stale Lightroom/ACR crs:Crop* tags from XMP while keeping hdrgm:* intact
-    for target_ifd in (doc.ifd0, raw_ifd):
-        xmp_tag = target_ifd.get_tag(TAG_XMP)
-        if xmp_tag is not None:
-            cleaned_xmp = strip_xmp_crop_tags(xmp_tag.raw_bytes)
-            target_ifd.set_tag(TAG_XMP, xmp_tag.tag_type, cleaned_xmp, doc.endian)
-            if info.hdr_info.has_xmp_hdr_gain_map and "XMP HDR metadata preserved" not in preserved_hdr:
-                preserved_hdr.append("XMP HDR metadata preserved")
+    # Apply XMP HDR mode (full / preserve / off) and strip stale crs:Crop*
+    eff_hdr_mode = save_options.effective_hdr_mode
+    xmp_existing = doc.ifd0.get_tag(TAG_XMP)
+    xmp_updated = apply_xmp_hdr_settings(
+        xmp_bytes=xmp_existing.raw_bytes if xmp_existing is not None else None,
+        hdr_mode=eff_hdr_mode.value,
+        hdr_max_value=save_options.hdr_max_value,
+    )
+    if xmp_updated is not None:
+        doc.ifd0.set_tag(
+            TAG_XMP,
+            xmp_existing.tag_type if xmp_existing is not None else TYPE_BYTE,
+            xmp_updated,
+            doc.endian,
+        )
+        if eff_hdr_mode == HdrOutputMode.FULL:
+            preserved_hdr.append(f"HDR Full (HDREditMode=1, Max={save_options.hdr_max_value})")
+        elif info.hdr_info.has_xmp_hdr_gain_map:
+            preserved_hdr.append("XMP HDR metadata preserved")
+
+    if raw_ifd is not doc.ifd0:
+        raw_xmp = raw_ifd.get_tag(TAG_XMP)
+        if raw_xmp is not None:
+            raw_ifd.set_tag(
+                TAG_XMP,
+                raw_xmp.tag_type,
+                strip_xmp_crop_tags(raw_xmp.raw_bytes),
+                doc.endian,
+            )
 
     if info.hdr_info.has_apple_hdr_tags:
         preserved_hdr.append("Apple HDR metadata preserved")
 
-    # 5. Crop embedded preview/thumbnail IFDs proportionally
-    _crop_preview_ifds(doc, info, raw_rect)
-    if info.hdr_info.has_preview_mpf_gain_map:
-        preserved_hdr.append("Preview MPF GainMap cropped")
+    # 4. Try Adobe DNG Converter backend first (when configured & eligible)
+    out_bytes: bytes | None = None
+    use_adc = (
+        save_options.backend in ("auto", "adobe_dng_converter")
+        and detect_adobe_dng_converter(save_options.adobe_dng_converter_path) is not None
+        and not info.hdr_info.is_float_hdr
+        and not info.hdr_info.has_aux_gain_map_subifd
+    )
 
-    # 6. Serialize full DNG and save with sequential conflict-free naming
-    out_bytes = serialize_full_dng(doc)
+    if use_adc:
+        # Stage fast uncompressed strips for Adobe DNG Converter to compress & embed previews/FastLoad
+        row_bytes = max(1, cropped_arr[0].nbytes)
+        rps = min(new_raw_h, max(16, (256 * 1024) // row_bytes))
+        raw_ifd.strip_chunks = [
+            _to_file_endian_bytes(cropped_arr[y : y + rps], doc.endian)
+            for y in range(0, new_raw_h, rps)
+        ]
+        raw_ifd.tile_chunks = None
+        for t_tag in (TAG_TILE_WIDTH, TAG_TILE_LENGTH, TAG_TILE_OFFSETS, TAG_TILE_BYTE_COUNTS):
+            raw_ifd.remove_tag(t_tag)
+        raw_ifd.set_tag(TAG_COMPRESSION, TYPE_SHORT, 1, doc.endian)
+        raw_ifd.set_tag(TAG_ROWS_PER_STRIP, TYPE_LONG, rps, doc.endian)
+        raw_ifd.remove_tag(TAG_PREDICTOR)
+
+        stage_bytes = serialize_full_dng(doc)
+        adc_bytes = _try_finalize_with_adobe_dng_converter(
+            intermediate_bytes=stage_bytes,
+            info=info,
+            save_options=save_options,
+        )
+        if adc_bytes is not None:
+            out_bytes = adc_bytes
+            preserved_hdr.append("Adobe DNG Converter finalized")
+
+    # 5. Built-in Pure-Python lossless encoder (default fallback or backend='builtin')
+    if out_bytes is None:
+        (
+            strip_chunks,
+            tile_chunks,
+            rows_per_strip,
+            tile_w,
+            tile_h,
+            final_comp,
+            final_pred,
+            enc_warnings,
+        ) = _encode_lossless_payload(
+            cropped_arr=cropped_arr,
+            orig_compression=info.compression_code,
+            endian=doc.endian,
+            photometric_code=info.photometric_code,
+            bits_per_sample=info.bits_per_sample,
+            lossless_compression=save_options.lossless_compression,
+        )
+        warnings.extend(enc_warnings)
+
+        if tile_chunks is not None:
+            raw_ifd.tile_chunks = tile_chunks
+            raw_ifd.strip_chunks = None
+            for s_tag in (TAG_STRIP_OFFSETS, TAG_STRIP_BYTE_COUNTS, TAG_ROWS_PER_STRIP):
+                raw_ifd.remove_tag(s_tag)
+            raw_ifd.set_tag(TAG_TILE_WIDTH, TYPE_LONG, tile_w, doc.endian)
+            raw_ifd.set_tag(TAG_TILE_LENGTH, TYPE_LONG, tile_h, doc.endian)
+        else:
+            raw_ifd.strip_chunks = strip_chunks
+            raw_ifd.tile_chunks = None
+            for t_tag in (
+                TAG_TILE_WIDTH,
+                TAG_TILE_LENGTH,
+                TAG_TILE_OFFSETS,
+                TAG_TILE_BYTE_COUNTS,
+            ):
+                raw_ifd.remove_tag(t_tag)
+            raw_ifd.set_tag(TAG_ROWS_PER_STRIP, TYPE_LONG, rows_per_strip, doc.endian)
+
+        raw_ifd.set_tag(TAG_COMPRESSION, TYPE_SHORT, final_comp, doc.endian)
+        if final_pred != 1 or raw_ifd.get_tag(TAG_PREDICTOR) is not None:
+            raw_ifd.set_tag(TAG_PREDICTOR, TYPE_SHORT, final_pred, doc.endian)
+
+        extra_notes = _apply_builtin_preview_and_fast_load_options(
+            doc=doc,
+            raw_ifd=raw_ifd,
+            cropped_arr=cropped_arr,
+            info=info,
+            raw_rect=raw_rect,
+            new_origin=new_origin,
+            new_crop_size=new_crop_size,
+            save_options=save_options,
+        )
+        preserved_hdr.extend(extra_notes)
+        if info.hdr_info.has_preview_mpf_gain_map:
+            preserved_hdr.append("Preview MPF GainMap cropped")
+
+        out_bytes = serialize_full_dng(doc)
+
+    # 6. Save atomically with sequential conflict-free naming
     reserved_path = reserve_output_path(input_path, output_dir)
     _write_bytes_to_reserved_path(reserved_path, out_bytes)
 
@@ -804,6 +1369,7 @@ def _execute_metadata_crop(
     clamped_display_rect: CropRect,
     raw_rect: tuple[int, int, int, int],
     output_dir: Path,
+    save_options: DngSaveOptions,
 ) -> CropResult:
     doc = parse_dng(input_path, load_payloads=False)
     raw_ifd = doc.find_raw_ifd()
@@ -829,22 +1395,34 @@ def _execute_metadata_crop(
     )
     raw_ifd.remove_tag(TAG_DEFAULT_USER_CROP)
 
-    # Clear stale XMP crs:Crop* while keeping HDR XMP untouched
-    for target_ifd in (doc.ifd0, raw_ifd):
-        xmp_tag = target_ifd.get_tag(TAG_XMP)
-        if xmp_tag is not None:
-            cleaned_xmp = strip_xmp_crop_tags(xmp_tag.raw_bytes)
-            if cleaned_xmp != xmp_tag.raw_bytes:
-                target_ifd.set_tag(TAG_XMP, xmp_tag.tag_type, cleaned_xmp, doc.endian)
+    # Apply XMP HDR mode and strip stale crs:Crop*
+    eff_hdr_mode = save_options.effective_hdr_mode
+    xmp_existing = doc.ifd0.get_tag(TAG_XMP)
+    xmp_updated = apply_xmp_hdr_settings(
+        xmp_bytes=xmp_existing.raw_bytes if xmp_existing is not None else None,
+        hdr_mode=eff_hdr_mode.value,
+        hdr_max_value=save_options.hdr_max_value,
+    )
+    if xmp_updated is not None and (
+        xmp_existing is None or xmp_updated != xmp_existing.raw_bytes
+    ):
+        doc.ifd0.set_tag(
+            TAG_XMP,
+            xmp_existing.tag_type if xmp_existing is not None else TYPE_BYTE,
+            xmp_updated,
+            doc.endian,
+        )
 
-    # Sync embedded JPEG preview / thumbnail so OS & quick viewers show the cropped view
-    _crop_preview_ifds(doc, info, raw_rect)
+    # Sync existing embedded JPEG preview / thumbnail so OS & quick viewers show cropped view
+    _crop_existing_preview_ifds(doc, info, raw_rect)
 
     out_bytes = serialize_metadata_patched_dng(doc)
     reserved_path = reserve_output_path(input_path, output_dir)
     _write_bytes_to_reserved_path(reserved_path, out_bytes)
 
     preserved_hdr: list[str] = ["Raw bitstream 100% untouched"]
+    if eff_hdr_mode == HdrOutputMode.FULL:
+        preserved_hdr.append(f"HDR Full (HDREditMode=1, Max={save_options.hdr_max_value})")
     preserved_hdr.extend(info.hdr_info.summary_badges)
 
     return CropResult(
@@ -864,10 +1442,12 @@ def crop_dng(
     crop_rect: CropRect,
     output_dir: Path,
     mode: CropMode = CropMode.PHYSICAL,
+    save_options: DngSaveOptions | None = None,
 ) -> CropResult:
     """Losslessly crop a DNG file in Physical Pixel or DNG Metadata mode."""
     src = Path(input_path)
     out_dir = Path(output_dir)
+    opts = save_options if save_options is not None else DngSaveOptions()
     info = inspect_dng(src)
     clamped = crop_rect.normalized(info.display_width, info.display_height)
 
@@ -886,6 +1466,7 @@ def crop_dng(
             clamped_display_rect=clamped,
             raw_rect=raw_rect,
             output_dir=out_dir,
+            save_options=opts,
         )
     return _execute_metadata_crop(
         input_path=src,
@@ -893,4 +1474,5 @@ def crop_dng(
         clamped_display_rect=clamped,
         raw_rect=raw_rect,
         output_dir=out_dir,
+        save_options=opts,
     )

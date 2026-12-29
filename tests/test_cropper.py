@@ -99,7 +99,9 @@ class TestCropper(unittest.TestCase):
                 meta = json.loads(proc.stdout)[0]
                 self.assertEqual(meta.get("IFD0:Model"), "Synthetic Float HDR Camera")
                 self.assertEqual(meta.get("XMP-hdrgm:GainMapMax"), 3.5)
-                self.assertNotIn("XMP-crs:HasCrop", meta)
+                self.assertEqual(meta.get("XMP-crs:HDREditMode"), 1)
+                self.assertEqual(meta.get("XMP-crs:HDRMaxValue"), "+8.00")
+                self.assertIs(meta.get("XMP-crs:HasCrop"), False)
 
     def test_physical_crop_bayer_cfa_with_portrait_orientation_and_odd_coords(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
