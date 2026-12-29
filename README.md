@@ -99,7 +99,7 @@ ui:
 | Shortcut | Action |
 | --- | --- |
 | `Enter` / `Ctrl+S` | Enqueue lossless crop save (`-01`, `-02`...) |
-| `Ctrl+Shift+S` | Save crop and immediately jump to next photo |
+| `Ctrl+Alt+S` | Save crop and immediately jump to next photo |
 | `Esc` / `C` / `Delete` | Clear current crop selection |
 | `A` | Select full image |
 | `↑` `↓` `←` `→` | Move crop by `1 px` (`Shift` = `10 px`); or prev/next photo if no crop |

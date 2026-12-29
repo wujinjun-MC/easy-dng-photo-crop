@@ -49,7 +49,7 @@ _HDR_MODE_LABELS: list[tuple[str, str]] = [
 _SHORTCUT_HELP = """Keyboard Shortcuts
 
   Enter / Ctrl+S          Save cropped .dng (-01, -02...)
-  Ctrl+Shift+S            Save crop and open next photo
+  Ctrl+Alt+S              Save crop and open next photo
   Esc / C / Delete        Clear current crop selection
   A                       Select full image
   Arrow Keys              Move crop by 1 px (Shift: 10 px)
@@ -564,7 +564,8 @@ class DngCropApp:
 
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-s>", lambda _e: self.save_current_crop(advance_next=False))
-        self.root.bind("<Control-S>", lambda _e: self.save_current_crop(advance_next=True))
+        self.root.bind("<Control-Alt-s>", lambda _e: self.save_current_crop(advance_next=True))
+        self.root.bind("<Control-Alt-S>", lambda _e: self.save_current_crop(advance_next=True))
         self.root.bind("<Control-o>", lambda _e: self.choose_work_dir())
         self.root.bind("<Control-O>", lambda _e: self.choose_output_dir())
         self.root.bind("<Control-z>", lambda _e: self.undo_crop())

@@ -1347,7 +1347,7 @@
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      saveCurrentCrop(e.shiftKey);
+      saveCurrentCrop(e.altKey);
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
