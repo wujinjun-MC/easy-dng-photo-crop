@@ -9,7 +9,7 @@ Environments | 环境:
 Directory Structure (Agent Workspace) | 文件夹结构 (Agent工作空间):
 - "src/": Top-level directory for codes.
 - "AGENTS.md" (this file): Including basic information of this project, file tree, writing/coding style and other requirements for AI Agents. If this file is in git, check if updates exist via git status.
-- "PROGRESS.md": Current progress. Agents must update this file after operations.
+- "PROGRESS.md": Current progress. Agents must update this file after operations. (Template: PROGRESS_SAMPLE.md)
 - ... (Add if needed)
 
 Code Style | 代码风格:
