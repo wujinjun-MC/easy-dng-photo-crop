@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Easy DNG Crop — Lossless HDR Photo Cropper</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Toolbar -->
+    <header class="topbar">
+      <div class="topbar-row dir-row">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">Easy DNG Crop</span>
+          <span class="brand-sub">Lossless HDR</span>
+        </div>
+
+        <div class="dir-group">
+          <label for="input-work-dir">Work Dir</label>
+          <input id="input-work-dir" type="text" spellcheck="false" />
+          <button id="btn-apply-work" class="btn btn-sm" title="Apply path">Apply</button>
+          <button id="btn-browse-work" class="btn btn-sm" title="Browse working directory (Ctrl+O)">Browse…</button>
+        </div>
+
+        <div class="dir-group">
+          <label for="input-output-dir">Save Dir</label>
+          <input id="input-output-dir" type="text" spellcheck="false" />
+          <button id="btn-apply-output" class="btn btn-sm" title="Apply output path">Apply</button>
+          <button id="btn-browse-output" class="btn btn-sm" title="Browse save directory (Ctrl+Shift+O)">Browse…</button>
+        </div>
+      </div>
+
+      <div class="topbar-row ctrl-row">
+        <div class="control-group">
+          <span class="ctrl-label">Mode</span>
+          <div class="segmented" id="mode-switch">
+            <button data-mode="physical" class="seg-btn active" title="Physically trim raw pixels & remap HDR metadata (M)">Physical Pixels</button>
+            <button data-mode="metadata" class="seg-btn" title="Keep raw bitstream 100% untouched & update DNG crop tags (M)">DNG Metadata</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="ctrl-label">Aspect</span>
+          <select id="select-aspect" class="select">
+            <option value="free">Free</option>
+            <option value="original">Original</option>
+            <option value="1:1">1:1</option>
+            <option value="3:2">3:2</option>
+            <option value="4:3">4:3</option>
+            <option value="16:9">16:9</option>
+          </select>
+          <button id="btn-swap-aspect" class="btn btn-sm" title="Swap aspect orientation">Swap</button>
+        </div>
+
+        <div class="control-group">
+          <span class="ctrl-label">Zoom</span>
+          <button id="btn-zoom-out" class="btn btn-sm" title="Zoom out (-)">−</button>
+          <span id="zoom-readout" class="zoom-readout">Fit</span>
+          <button id="btn-zoom-in" class="btn btn-sm" title="Zoom in (+)">+</button>
+          <button id="btn-zoom-fit" class="btn btn-sm" title="Fit to window (0 / F)">Fit</button>
+          <button id="btn-zoom-100" class="btn btn-sm" title="100% 1:1 pixels (1)">100%</button>
+        </div>
+
+        <div class="control-group spacer-left">
+          <button id="btn-refresh" class="btn btn-sm" title="Refresh directory (R / F5)">Refresh</button>
+          <button id="btn-help" class="btn btn-sm" title="Keyboard shortcuts (? / F1)">Shortcuts (?)</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <span id="file-count-label">DNG Files (0)</span>
+          <input id="file-filter" type="search" placeholder="Filter…" class="filter-input" />
+        </div>
+        <ul id="file-list" class="file-list"></ul>
+
+        <section class="info-card">
+          <div class="info-title">File &amp; HDR Info</div>
+          <div id="meta-dims" class="meta-line">Dimensions: —</div>
+          <div id="meta-fmt" class="meta-line">Format: —</div>
+          <div id="meta-comp" class="meta-line">Compression: —</div>
+          <div id="hdr-badges" class="hdr-badges"></div>
+          <div id="next-output-preview" class="next-output">Next save: —</div>
+        </section>
+      </aside>
+
+      <!-- Canvas & Bottom Action Bar -->
+      <main class="editor-pane">
+        <div class="canvas-wrap" id="canvas-wrap">
+          <canvas id="crop-canvas"></canvas>
+          <div id="canvas-overlay-msg" class="canvas-overlay-msg hidden"></div>
+        </div>
+
+        <footer class="action-bar">
+          <div class="coords-group">
+            <label>X <input id="coord-x" type="number" min="0" value="0" /></label>
+            <label>Y <input id="coord-y" type="number" min="0" value="0" /></label>
+            <label>W <input id="coord-w" type="number" min="0" value="0" /></label>
+            <label>H <input id="coord-h" type="number" min="0" value="0" /></label>
+          </div>
+
+          <div class="actions-group">
+            <button id="btn-prev" class="btn" title="Previous photo ([ / PgUp)">◀ Prev</button>
+            <button id="btn-next" class="btn" title="Next photo (] / PgDn)">Next ▶</button>
+            <span class="divider"></span>
+            <button id="btn-full" class="btn" title="Select full image (A)">Full (A)</button>
+            <button id="btn-clear" class="btn" title="Clear crop (Esc / C / Del)">Clear (Esc)</button>
+            <span class="divider"></span>
+            <button id="btn-save" class="btn btn-primary" title="Save lossless crop (Enter / Ctrl+S)">Save Crop</button>
+            <button id="btn-save-next" class="btn btn-accent-outline" title="Save and open next photo (Ctrl+Shift+S)">Save &amp; Next</button>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <!-- Bottom Status Strip -->
+    <div class="status-strip">
+      <span id="status-text">Ready</span>
+      <span id="codec-status" class="codec-status"></span>
+    </div>
+  </div>
+
+  <!-- Directory Browser Modal -->
+  <div id="dir-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-dir">
+      <div class="modal-header">
+        <h3 id="dir-modal-title">Select Directory</h3>
+        <button id="dir-modal-close" class="btn btn-sm">✕</button>
+      </div>
+      <div class="dir-modal-nav">
+        <div id="dir-drives" class="drives-bar"></div>
+        <div class="dir-path-row">
+          <button id="dir-up-btn" class="btn btn-sm">↑ Up</button>
+          <input id="dir-modal-path" type="text" spellcheck="false" />
+          <button id="dir-go-btn" class="btn btn-sm">Go</button>
+        </div>
+        <div id="dir-modal-dng-count" class="meta-line"></div>
+      </div>
+      <ul id="dir-modal-list" class="dir-list"></ul>
+      <div class="modal-footer">
+        <button id="dir-modal-cancel" class="btn">Cancel</button>
+        <button id="dir-modal-select" class="btn btn-primary">Select This Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Help Modal -->
+  <div id="help-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-help">
+      <div class="modal-header">
+        <h3>Keyboard Shortcuts</h3>
+        <button id="help-modal-close" class="btn btn-sm">✕</button>
+      </div>
+      <table class="shortcut-table">
+        <tbody>
+          <tr><td><kbd>Enter</kbd> / <kbd>Ctrl+S</kbd></td><td>Save lossless cropped .dng (-01, -02…)</td></tr>
+          <tr><td><kbd>Ctrl+Shift+S</kbd></td><td>Save crop and advance to next photo</td></tr>
+          <tr><td><kbd>Esc</kbd> / <kbd>C</kbd> / <kbd>Del</kbd></td><td>Clear current crop region</td></tr>
+          <tr><td><kbd>A</kbd></td><td>Select full image</td></tr>
+          <tr><td><kbd>↑ ↓ ← →</kbd></td><td>Move crop 1 px (<kbd>Shift</kbd> = 10 px); or prev/next photo if no crop</td></tr>
+          <tr><td><kbd>Ctrl + ↑ ↓ ← →</kbd></td><td>Resize crop edge 1 px (<kbd>Ctrl+Shift</kbd> = 10 px)</td></tr>
+          <tr><td><kbd>[</kbd> / <kbd>]</kbd> / <kbd>PgUp</kbd> / <kbd>PgDn</kbd></td><td>Previous / Next .dng photo</td></tr>
+          <tr><td><kbd>+</kbd> / <kbd>-</kbd> / <kbd>Wheel</kbd></td><td>Zoom in / Zoom out</td></tr>
+          <tr><td><kbd>0</kbd> / <kbd>F</kbd></td><td>Fit image to viewport</td></tr>
+          <tr><td><kbd>1</kbd></td><td>Zoom 100% (1:1 pixels)</td></tr>
+          <tr><td><kbd>Space</kbd> + Drag / Middle Drag</td><td>Pan viewport</td></tr>
+          <tr><td><kbd>M</kbd></td><td>Toggle Physical Pixels / DNG Metadata mode</td></tr>
+          <tr><td><kbd>Ctrl+Z</kbd></td><td>Undo last crop box adjustment</td></tr>
+          <tr><td><kbd>R</kbd> / <kbd>F5</kbd></td><td>Refresh file list</td></tr>
+          <tr><td><kbd>Ctrl+O</kbd> / <kbd>Ctrl+Shift+O</kbd></td><td>Browse Working Dir / Save Dir</td></tr>
+          <tr><td><kbd>?</kbd> / <kbd>F1</kbd></td><td>Toggle this shortcuts dialog</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

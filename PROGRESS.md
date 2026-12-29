@@ -10,9 +10,9 @@ Status key — `[ ]` Not started · `[-]` In progress · `[x]` Completed · `[!]
 | --- | --- | --- |
 | 1. Structure & Dependencies | [x] | Created `pyproject.toml`, `requirements.txt`, `main.py`; installed `imagecodecs 2026.11.11` & `rawpy 0.28.0`. |
 | 2. Core Lossless DNG & HDR Engine | [x] | Implemented `models.py`, `naming.py`, `geometry.py`, `tiff_dng.py`, `hdr_meta.py`, `preview.py`, `cropper.py`, `__main__.py`; verified codec imports (`ljpeg`, `jpegxl`, `rawpy`). |
-| 3. Python GUI (`tkinter`) | [-] | Building interactive crop canvas & desktop studio app. |
-| 4. WebUI (`Flask` + HTML5 Canvas) | [ ] | Build REST API, folder browser modal, and frontend canvas cropper. |
-| 5. Automated & Manual Verification | [ ] | Synthetic DNG test suite, `exiftool` checks, WebUI browser check, GUI smoke test. |
+| 3. Python GUI (`tkinter`) | [x] | Implemented `src/dng_crop/gui/canvas.py` and `app.py` (drag-crop, 8 handles, zoom/pan, mode toggle, folder pickers, shortcuts). |
+| 4. WebUI (`Flask` + HTML5 Canvas) | [x] | Implemented `src/dng_crop/web/server.py`, `index.html`, `style.css`, `app.js` (REST API, visual directory browser modal, canvas cropper, shortcuts). |
+| 5. Automated & Manual Verification | [-] | Writing synthetic DNG factory and unit/integration test suite. |
 
 ## Working rules and final checks
 
@@ -40,3 +40,4 @@ Format:
 
 - **2026-12-29 07:49** (`Antigravity`) — Initialized project scaffolding (`pyproject.toml`, `requirements.txt`, `main.py`, `PROGRESS.md`) and started installing optional codec packages (`imagecodecs`, `rawpy`).
 - **2026-12-29 07:55** (`Antigravity`) — Implemented complete core lossless DNG & HDR engine (`src/dng_crop/core/*`) and CLI dispatcher (`src/dng_crop/__main__.py`); verified `imagecodecs` (`ljpeg`, `jpegxl`) and `rawpy` availability.
+- **2026-12-29 08:02** (`Antigravity`) — Implemented `tkinter` desktop GUI (`src/dng_crop/gui/*`) and Flask + HTML5 Canvas WebUI (`src/dng_crop/web/*`), plus `.gitignore`.
