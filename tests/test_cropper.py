@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import tifffile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from dng_crop.core.cropper import crop_dng, inspect_dng
+from dng_crop.core.models import CropMode, CropRect
+from dng_crop.core.preview import render_dng_preview
+from tests.dng_factory import create_bayer_cfa_dng, create_float_hdr_dng
+
+
+def _read_raw_page_array(dng_path: Path) -> np.ndarray:
+    with tifffile.TiffFile(dng_path) as tif:
+        for page in tif.pages:
+            sub_pages = getattr(page, "pages", None)
+            if sub_pages:
+                for sub in sub_pages:
+                    tag = sub.tags.get("NewSubfileType")
+                    if tag is not None and tag.value == 0:
+                        return sub.asarray()
+            tag = page.tags.get("NewSubfileType")
+            if tag is None or tag.value == 0:
+                return page.asarray()
+        return tif.pages[0].asarray()
+
+
+class TestCropper(unittest.TestCase):
+    def test_physical_crop_float_hdr_preserves_bit_exact_hdr_pixels_and_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            src_path, orig_hdr = create_float_hdr_dng(
+                work / "sunset_hdr.dng",
+                width=128,
+                height=96,
+                orientation=1,
+                include_hdr_meta=True,
+            )
+
+            info_before = inspect_dng(src_path)
+            self.assertTrue(info_before.hdr_info.is_float_hdr)
+            self.assertTrue(info_before.hdr_info.has_profile_gain_table_map)
+            self.assertTrue(info_before.hdr_info.has_opcode_gain_map)
+            self.assertTrue(info_before.hdr_info.has_aux_gain_map_subifd)
+            self.assertTrue(info_before.hdr_info.has_xmp_hdr_gain_map)
+            self.assertTrue(info_before.hdr_info.has_preview_mpf_gain_map)
+
+            rect = CropRect(x=24, y=16, width=64, height=48)
+            res = crop_dng(
+                input_path=src_path,
+                crop_rect=rect,
+                output_dir=out_dir,
+                mode=CropMode.PHYSICAL,
+            )
+
+            self.assertEqual(res.output_path.name, "sunset_hdr-01.dng")
+            self.assertTrue(res.output_path.exists())
+            self.assertLess(res.output_file_size, src_path.stat().st_size)
+
+            # Bit-exact float32 HDR pixel verification (luminance > 1.0 intact!)
+            cropped_arr = _read_raw_page_array(res.output_path)
+            expected = orig_hdr[16:64, 24:88]
+            self.assertEqual(cropped_arr.dtype, np.float32)
+            self.assertTrue(np.array_equal(cropped_arr, expected))
+            self.assertGreater(float(np.max(cropped_arr)), 5.0)
+
+            # Inspect output DNG metadata & HDR indicators
+            info_after = inspect_dng(res.output_path)
+            self.assertEqual((info_after.display_width, info_after.display_height), (64, 48))
+            self.assertTrue(info_after.hdr_info.is_float_hdr)
+            self.assertTrue(info_after.hdr_info.has_profile_gain_table_map)
+            self.assertTrue(info_after.hdr_info.has_opcode_gain_map)
+            self.assertTrue(info_after.hdr_info.has_aux_gain_map_subifd)
+            self.assertTrue(info_after.hdr_info.has_xmp_hdr_gain_map)
+
+            # Verify preview renders cleanly on the cropped HDR DNG
+            preview_img, _ = render_dng_preview(res.output_path, max_dim=512)
+            self.assertEqual(preview_img.size, (64, 48))
+
+            # Optional external verification via exiftool if installed
+            exiftool_bin = shutil.which("exiftool")
+            if exiftool_bin:
+                proc = subprocess.run(
+                    [exiftool_bin, "-j", "-G1", str(res.output_path)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                meta = json.loads(proc.stdout)[0]
+                self.assertEqual(meta.get("IFD0:Model"), "Synthetic Float HDR Camera")
+                self.assertEqual(meta.get("XMP-hdrgm:GainMapMax"), 3.5)
+                self.assertNotIn("XMP-crs:HasCrop", meta)
+
+    def test_physical_crop_bayer_cfa_with_portrait_orientation_and_odd_coords(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            src_path, orig_raw = create_bayer_cfa_dng(
+                work / "portrait_raw.dng",
+                width=160,
+                height=120,
+                orientation=6,  # 90 deg CW
+                active_margin=4,
+                compression=1,
+            )
+
+            info_before = inspect_dng(src_path)
+            # ActiveArea=152x112, DefaultCropSize=148x108 -> Orientation 6 display=108x148
+            self.assertEqual((info_before.display_width, info_before.display_height), (108, 148))
+
+            rect = CropRect(x=13, y=17, width=51, height=73)
+            res = crop_dng(
+                input_path=src_path,
+                crop_rect=rect,
+                output_dir=out_dir,
+                mode=CropMode.PHYSICAL,
+            )
+            self.assertEqual(res.output_path.name, "portrait_raw-01.dng")
+
+            sx0, sy0, sx1, sy1 = res.raw_slice_rect
+            cropped_arr = _read_raw_page_array(res.output_path)
+            self.assertTrue(np.array_equal(cropped_arr, orig_raw[sy0:sy1, sx0:sx1]))
+
+            info_after = inspect_dng(res.output_path)
+            self.assertEqual((info_after.display_width, info_after.display_height), (51, 73))
+            self.assertEqual(info_after.orientation, 6)
+
+    def test_metadata_crop_preserves_raw_pixels_byte_for_byte_and_updates_crop_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            src_path, orig_hdr = create_float_hdr_dng(
+                work / "meta_test.dng",
+                width=128,
+                height=96,
+                orientation=1,
+                include_hdr_meta=True,
+            )
+
+            rect1 = CropRect(x=16, y=12, width=80, height=60)
+            res1 = crop_dng(
+                input_path=src_path,
+                crop_rect=rect1,
+                output_dir=out_dir,
+                mode=CropMode.METADATA,
+            )
+            self.assertEqual(res1.output_path.name, "meta_test-01.dng")
+
+            # Raw array must remain 100% identical to original
+            raw_after = _read_raw_page_array(res1.output_path)
+            self.assertTrue(np.array_equal(raw_after, orig_hdr))
+
+            # Display dimensions must reflect the new DefaultCropOrigin / DefaultCropSize
+            info1 = inspect_dng(res1.output_path)
+            self.assertEqual(info1.default_crop_origin, (16.0, 12.0))
+            self.assertEqual(info1.default_crop_size, (80.0, 60.0))
+            self.assertEqual((info1.display_width, info1.display_height), (80, 60))
+
+            # Second crop produces -02.dng automatically
+            rect2 = CropRect(x=0, y=0, width=50, height=40)
+            res2 = crop_dng(
+                input_path=src_path,
+                crop_rect=rect2,
+                output_dir=out_dir,
+                mode=CropMode.METADATA,
+            )
+            self.assertEqual(res2.output_path.name, "meta_test-02.dng")
+
+    def test_big_endian_dng_physical_and_metadata_crop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            src_path, orig_raw = create_bayer_cfa_dng(
+                work / "big_endian.dng",
+                width=120,
+                height=100,
+                orientation=1,
+                active_margin=4,
+                compression=8,
+                endian=">",
+            )
+            rect = CropRect(x=10, y=8, width=48, height=40)
+            res_phys = crop_dng(src_path, rect, out_dir, CropMode.PHYSICAL)
+            self.assertEqual(res_phys.output_path.name, "big_endian-01.dng")
+            sx0, sy0, sx1, sy1 = res_phys.raw_slice_rect
+            cropped = _read_raw_page_array(res_phys.output_path)
+            self.assertTrue(np.array_equal(cropped, orig_raw[sy0:sy1, sx0:sx1]))
+
+            res_meta = crop_dng(src_path, rect, out_dir, CropMode.METADATA)
+            self.assertEqual(res_meta.output_path.name, "big_endian-02.dng")
+            self.assertTrue(np.array_equal(_read_raw_page_array(res_meta.output_path), orig_raw))
+
+    def test_jpegxl_linear_hdr_physical_crop_lossless(self) -> None:
+        try:
+            import imagecodecs
+        except Exception:
+            self.skipTest("imagecodecs not installed")
+        if not hasattr(imagecodecs, "jpegxl_encode"):
+            self.skipTest("jpegxl codec unavailable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            src_path, orig_arr = create_float_hdr_dng(
+                work / "jxl_hdr.dng",
+                width=96,
+                height=64,
+                orientation=1,
+                include_hdr_meta=True,
+            )
+            # Re-pack raw strip as lossless JPEG-XL uint16 Linear DNG
+            from dng_crop.core.tiff_dng import (
+                TAG_BITS_PER_SAMPLE,
+                TAG_COMPRESSION,
+                TAG_SAMPLE_FORMAT,
+                TYPE_SHORT,
+                parse_dng,
+                serialize_full_dng,
+            )
+
+            u16_rgb = np.clip(orig_arr * 4000.0, 0, 65535).astype(np.uint16)
+            jxl_bytes = bytes(imagecodecs.jpegxl_encode(u16_rgb, lossless=True))
+            doc = parse_dng(src_path, load_payloads=True)
+            raw_ifd = doc.find_raw_ifd()
+            raw_ifd.strip_chunks = [jxl_bytes]
+            raw_ifd.set_tag(TAG_BITS_PER_SAMPLE, TYPE_SHORT, (16, 16, 16), doc.endian)
+            raw_ifd.set_tag(TAG_SAMPLE_FORMAT, TYPE_SHORT, (1, 1, 1), doc.endian)
+            raw_ifd.set_tag(TAG_COMPRESSION, TYPE_SHORT, 52546, doc.endian)
+            jxl_path = work / "proraw_jxl.dng"
+            jxl_path.write_bytes(serialize_full_dng(doc))
+
+            rect = CropRect(x=16, y=8, width=48, height=32)
+            res = crop_dng(jxl_path, rect, out_dir, CropMode.PHYSICAL)
+            self.assertEqual(res.output_path.name, "proraw_jxl-01.dng")
+            cropped = _read_raw_page_array(res.output_path)
+            self.assertTrue(np.array_equal(cropped, u16_rgb[8:40, 16:64]))
+
+    def test_cli_crop_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "cli_out"
+            src_path, _ = create_float_hdr_dng(work / "cli_photo.dng")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parents[1] / "main.py"),
+                    "crop",
+                    str(src_path),
+                    "--box",
+                    "12",
+                    "10",
+                    "50",
+                    "40",
+                    "--output",
+                    str(out_dir),
+                    "--mode",
+                    "physical",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("cli_photo-01.dng", proc.stdout)
+            self.assertTrue((out_dir / "cli_photo-01.dng").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

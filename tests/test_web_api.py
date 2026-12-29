@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from dng_crop.core.models import CropMode
+from dng_crop.web.server import create_app
+from tests.dng_factory import create_bayer_cfa_dng, create_float_hdr_dng
+
+
+class TestWebApi(unittest.TestCase):
+    def test_web_api_full_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            create_bayer_cfa_dng(work / "alpha.dng")
+            create_float_hdr_dng(work / "beta_hdr.dng")
+
+            app = create_app(
+                work_dir=work,
+                output_dir=out_dir,
+                default_mode=CropMode.PHYSICAL,
+            )
+            client = app.test_client()
+
+            # Home HTML
+            home = client.get("/")
+            self.assertEqual(home.status_code, 200)
+            self.assertIn(b"Easy DNG Crop", home.data)
+
+            # State listing
+            state = client.get("/api/state").get_json()
+            self.assertEqual([f["name"] for f in state["files"]], ["alpha.dng", "beta_hdr.dng"])
+            self.assertEqual(state["mode"], "physical")
+
+            # Info endpoint
+            info_res = client.get("/api/files/beta_hdr.dng/info").get_json()
+            self.assertTrue(info_res["info"]["hdr_info"]["is_float_hdr"])
+            self.assertEqual(info_res["next_output_name"], "beta_hdr-01.dng")
+
+            # Preview endpoint
+            prev_res = client.get("/api/files/beta_hdr.dng/preview?max_dim=512")
+            self.assertEqual(prev_res.status_code, 200)
+            self.assertEqual(prev_res.mimetype, "image/jpeg")
+            self.assertTrue(prev_res.data.startswith(b"\xff\xd8"))
+
+            # Path traversal rejection
+            bad_res = client.get("/api/files/../alpha.dng/info")
+            self.assertEqual(bad_res.status_code, 404)
+
+            # Crop physical -> -01.dng
+            crop1 = client.post(
+                "/api/crop",
+                json={
+                    "filename": "beta_hdr.dng",
+                    "rect": {"x": 10, "y": 10, "width": 60, "height": 40},
+                    "mode": "physical",
+                },
+            ).get_json()
+            self.assertEqual(crop1["result"]["output_filename"], "beta_hdr-01.dng")
+            self.assertEqual(crop1["next_output_name"], "beta_hdr-02.dng")
+            self.assertEqual(crop1["saved_count"], 1)
+
+            # Crop metadata -> -02.dng
+            crop2 = client.post(
+                "/api/crop",
+                json={
+                    "filename": "beta_hdr.dng",
+                    "rect": {"x": 20, "y": 10, "width": 50, "height": 40},
+                    "mode": "metadata",
+                },
+            ).get_json()
+            self.assertEqual(crop2["result"]["output_filename"], "beta_hdr-02.dng")
+            self.assertEqual(crop2["saved_count"], 2)
+
+            # Directory browser API
+            fs_res = client.get(f"/api/fs/list?path={work}").get_json()
+            self.assertEqual(fs_res["dng_count"], 2)
+            self.assertTrue(any(d["name"] == "crop" for d in fs_res["subdirs"]))
+
+            # Changing output folder via /api/config
+            custom_out = work / "exports"
+            cfg_res = client.post(
+                "/api/config",
+                json={"output_dir": str(custom_out)},
+            ).get_json()
+            self.assertEqual(Path(cfg_res["output_dir"]), custom_out.resolve())
+
+
+if __name__ == "__main__":
+    unittest.main()

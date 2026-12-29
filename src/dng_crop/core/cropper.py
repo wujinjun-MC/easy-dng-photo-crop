@@ -256,15 +256,22 @@ def inspect_dng(path: Path) -> DngInfo:
     )
 
 
+def _iter_tifffile_pages(pages_seq: Any) -> list[tifffile.TiffPage]:
+    found: list[tifffile.TiffPage] = []
+    if not pages_seq:
+        return found
+    for page in pages_seq:
+        found.append(page)
+        sub_pages = getattr(page, "pages", None)
+        if sub_pages:
+            found.extend(_iter_tifffile_pages(sub_pages))
+    return found
+
+
 def _find_tifffile_page(tif: tifffile.TiffFile, target_offset: int) -> tifffile.TiffPage | None:
-    for page in tif.pages:
+    for page in _iter_tifffile_pages(tif.pages):
         if getattr(page, "offset", -1) == target_offset:
             return page
-        subifds = getattr(page, "subifds", None)
-        if subifds:
-            for sub in subifds:
-                if getattr(sub, "offset", -1) == target_offset:
-                    return sub
     return None
 
 

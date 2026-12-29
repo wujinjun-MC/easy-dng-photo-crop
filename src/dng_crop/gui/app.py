@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import ctypes
+import queue
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Callable
 
 from ..core.cropper import crop_dng, get_codec_capabilities, inspect_dng
 from ..core.models import CropMode, CropRect, CropResult, DngInfo
@@ -100,6 +102,7 @@ class DngCropApp:
         self._saving: bool = False
         self._updating_spinboxes: bool = False
         self._aspect_swapped: bool = False
+        self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
 
         # Tk variables
         self.var_work_dir = tk.StringVar(value=str(self.work_dir))
@@ -118,7 +121,23 @@ class DngCropApp:
         self._configure_styles()
         self._build_layout()
         self._bind_shortcuts()
+        self.root.after(20, self._poll_ui_queue)
         self.refresh_file_list(select_first=True)
+
+    def _poll_ui_queue(self) -> None:
+        while True:
+            try:
+                cb = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                cb()
+            except tk.TclError:
+                return
+        try:
+            self.root.after(20, self._poll_ui_queue)
+        except tk.TclError:
+            pass
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -255,11 +274,11 @@ class DngCropApp:
             side="left",
             padx=2,
         )
-        ttk.Button(ctrl_row, text="Fit", width=4, command=self.canvas.fit_to_window).pack(
+        ttk.Button(ctrl_row, text="Fit", width=4, command=lambda: self.canvas.fit_to_window()).pack(
             side="left",
             padx=(4, 2),
         )
-        ttk.Button(ctrl_row, text="100%", width=5, command=self.canvas.zoom_to_100).pack(
+        ttk.Button(ctrl_row, text="100%", width=5, command=lambda: self.canvas.zoom_to_100()).pack(
             side="left",
             padx=2,
         )
@@ -680,9 +699,11 @@ class DngCropApp:
         def worker() -> None:
             try:
                 img, info = self._preview_cache.get_preview(path, max_dim=2048)
-                self.root.after(0, lambda: self._on_preview_loaded(gen, img, info, None))
+                self._ui_queue.put(lambda: self._on_preview_loaded(gen, img, info, None))
             except Exception as exc:
-                self.root.after(0, lambda err=str(exc): self._on_preview_loaded(gen, None, None, err))
+                self._ui_queue.put(
+                    lambda err=str(exc): self._on_preview_loaded(gen, None, None, err)
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -850,9 +871,9 @@ class DngCropApp:
                     output_dir=out_dir,
                     mode=mode,
                 )
-                self.root.after(0, lambda: self._on_save_done(result, None, advance_next))
+                self._ui_queue.put(lambda: self._on_save_done(result, None, advance_next))
             except Exception as exc:
-                self.root.after(0, lambda err=str(exc): self._on_save_done(None, err, False))
+                self._ui_queue.put(lambda err=str(exc): self._on_save_done(None, err, False))
 
         threading.Thread(target=worker, daemon=True).start()
 
