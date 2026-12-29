@@ -311,12 +311,13 @@ def render_dng_preview(
 
 
 class PreviewCache:
-    """Thread-safe bounded LRU cache for rendered DNG previews."""
+    """Thread-safe bounded LRU cache for rendered DNG previews & JPEG bytes."""
 
-    def __init__(self, max_items: int = 16) -> None:
+    def __init__(self, max_items: int = 24) -> None:
         self._max_items = max(1, max_items)
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, int, int, int], tuple[Image.Image, DngInfo]] = OrderedDict()
+        self._jpeg_cache: OrderedDict[tuple[str, int, int, int, int], bytes] = OrderedDict()
 
     def get_preview(self, path: Path, max_dim: int = 2048) -> tuple[Image.Image, DngInfo]:
         resolved = Path(path).resolve()
@@ -328,6 +329,23 @@ class PreviewCache:
                 self._cache.move_to_end(key)
                 return cached
 
+            # Reuse a larger already-cached preview for the same file instead of re-decoding RAW
+            for (c_path, c_mtime, c_size, c_dim), (c_img, c_info) in reversed(self._cache.items()):
+                if (
+                    c_path == str(resolved)
+                    and c_mtime == stat.st_mtime_ns
+                    and c_size == stat.st_size
+                    and c_dim >= max_dim
+                ):
+                    resized = c_img.copy()
+                    if max(resized.width, resized.height) > max_dim:
+                        resized.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                    self._cache[key] = (resized, c_info)
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > self._max_items:
+                        self._cache.popitem(last=False)
+                    return (resized, c_info)
+
         result = render_dng_preview(resolved, max_dim=max_dim)
         with self._lock:
             self._cache[key] = result
@@ -336,6 +354,35 @@ class PreviewCache:
                 self._cache.popitem(last=False)
         return result
 
+    def get_preview_jpeg_bytes(
+        self,
+        path: Path,
+        max_dim: int = 2048,
+        quality: int = 90,
+    ) -> bytes:
+        """Return cached JPEG-encoded preview bytes for fast WebUI serving."""
+        resolved = Path(path).resolve()
+        stat = resolved.stat()
+        jkey = (str(resolved), stat.st_mtime_ns, stat.st_size, max_dim, quality)
+        with self._lock:
+            cached_bytes = self._jpeg_cache.get(jkey)
+            if cached_bytes is not None:
+                self._jpeg_cache.move_to_end(jkey)
+                return cached_bytes
+
+        img, _ = self.get_preview(resolved, max_dim=max_dim)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, progressive=True)
+        jpeg_bytes = buf.getvalue()
+
+        with self._lock:
+            self._jpeg_cache[jkey] = jpeg_bytes
+            self._jpeg_cache.move_to_end(jkey)
+            while len(self._jpeg_cache) > self._max_items * 2:
+                self._jpeg_cache.popitem(last=False)
+        return jpeg_bytes
+
     def clear(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._jpeg_cache.clear()

@@ -58,13 +58,35 @@ def _resolve_file_in_work_dir(work_dir: Path, filename: str) -> Path | None:
     return candidate
 
 
-def _serialize_state(state: WebState) -> dict[str, Any]:
+_LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
+
+
+def _is_remote_request() -> bool:
+    """Detect whether the current HTTP request comes from a non-localhost client."""
+    # Allow explicit override (?remote=1 / ?remote=0) for testing or user preference
+    override = request.args.get("remote")
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+
+    remote_addr = (request.remote_addr or "").strip().lower()
+    host_only = (request.host or "").split(":")[0].strip().lower()
+    if remote_addr and remote_addr not in _LOCALHOST_HOSTS:
+        return True
+    if host_only and host_only not in _LOCALHOST_HOSTS:
+        return True
+    return False
+
+
+def _serialize_state(state: WebState, is_remote: bool = False) -> dict[str, Any]:
     with state.lock:
         work_dir = state.work_dir
         output_dir = state.output_dir
         custom_out = state.custom_output_dir
         mode = state.mode
         dng_save = state.dng_save
+        preview_max_dim = state.app_config.preview_max_dim
         config_path = str(state.app_config.config_path) if state.app_config.config_path else None
         counts = dict(state.saved_counts)
 
@@ -72,13 +94,17 @@ def _serialize_state(state: WebState) -> dict[str, Any]:
     file_entries = []
     for fpath in files:
         try:
-            fsize = fpath.stat().st_size
+            st = fpath.stat()
+            fsize = st.st_size
+            mtime_ns = st.st_mtime_ns
         except OSError:
             fsize = 0
+            mtime_ns = 0
         file_entries.append(
             {
                 "name": fpath.name,
                 "size": fsize,
+                "mtime_ns": mtime_ns,
                 "saved_count": counts.get(str(fpath.resolve()), 0),
             }
         )
@@ -89,6 +115,8 @@ def _serialize_state(state: WebState) -> dict[str, Any]:
         "custom_output_dir": custom_out,
         "mode": mode.value,
         "dng_save": dng_save.to_dict(),
+        "preview_max_dim": preview_max_dim,
+        "is_remote": is_remote,
         "config_path": config_path,
         "capabilities": get_codec_capabilities(dng_save.adobe_dng_converter_path),
         "queue": state.save_queue.snapshot(),
@@ -137,7 +165,7 @@ def create_app(
         save_queue=save_queue,
     )
     state_holder.append(state)
-    preview_cache = PreviewCache(max_items=16)
+    preview_cache = PreviewCache(max_items=28)
 
     app = Flask(
         __name__,
@@ -153,7 +181,7 @@ def create_app(
 
     @app.get("/api/state")
     def api_get_state() -> Response:
-        return jsonify(_serialize_state(state))
+        return jsonify(_serialize_state(state, is_remote=_is_remote_request()))
 
     @app.post("/api/config")
     def api_update_config() -> tuple[Response, int] | Response:
@@ -209,7 +237,7 @@ def create_app(
                 state.app_config.dng_save = state.dng_save
                 saved_yaml_path = str(save_config(state.app_config))
 
-        resp_data = _serialize_state(state)
+        resp_data = _serialize_state(state, is_remote=_is_remote_request())
         if saved_yaml_path is not None:
             resp_data["saved_config_path"] = saved_yaml_path
         return jsonify(resp_data)
@@ -288,28 +316,41 @@ def create_app(
     def api_file_preview(filename: str) -> tuple[Response, int] | Response:
         with state.lock:
             work_dir = state.work_dir
+            default_full_dim = state.app_config.preview_max_dim
         file_path = _resolve_file_in_work_dir(work_dir, filename)
         if file_path is None:
             return (jsonify({"error": f"DNG file not found: {filename}"}), 404)
 
-        max_dim = request.args.get("max_dim", default=2048, type=int)
-        max_dim = max(256, min(4096, max_dim))
+        tier = request.args.get("tier", default="full").strip().lower()
+        if tier == "thumb":
+            default_dim = 640
+            default_quality = 72
+        else:
+            default_dim = default_full_dim
+            default_quality = 90
+
+        max_dim = request.args.get("max_dim", default=default_dim, type=int)
+        max_dim = max(160, min(4096, max_dim))
+        quality = request.args.get("quality", default=default_quality, type=int)
+        quality = max(45, min(95, quality))
 
         stat = file_path.stat()
-        etag = f'"{stat.st_mtime_ns}-{stat.st_size}-{max_dim}"'
+        etag = f'"{stat.st_mtime_ns}-{stat.st_size}-{tier}-{max_dim}-{quality}"'
         if request.headers.get("If-None-Match") == etag:
             return Response(status=304)
 
         try:
-            img, _ = preview_cache.get_preview(file_path, max_dim=max_dim)
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=90)
+            jpeg_bytes = preview_cache.get_preview_jpeg_bytes(
+                file_path,
+                max_dim=max_dim,
+                quality=quality,
+            )
         except Exception as exc:
             return (jsonify({"error": str(exc)}), 500)
 
-        resp = Response(buf.getvalue(), mimetype="image/jpeg")
+        resp = Response(jpeg_bytes, mimetype="image/jpeg")
         resp.headers["ETag"] = etag
-        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Cache-Control"] = "private, max-age=3600"
         return resp
 
     @app.post("/api/crop")

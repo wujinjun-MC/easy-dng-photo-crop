@@ -49,6 +49,15 @@
     lastCommittedCrop: null,
     rememberedCrops: new Map(), // key: `${workDir}|${filename}` -> CropRect | null
     navToken: 0,
+    isRemote: false,
+    previewMaxDim: 2048,
+    infoCache: new Map(),       // key -> infoPayload
+    thumbImgCache: new Map(),   // key -> HTMLImageElement (max 48)
+    fullImgCache: new Map(),    // key -> HTMLImageElement (max 16)
+    inflightLoads: new Map(),   // cacheKey -> Promise
+    preloadSession: 0,
+    preloadPending: [],
+    preloadActive: 0,
     queuePending: 0,
     inFlightEnqueues: 0,
     seenFinishedJobIds: new Set(),
@@ -686,10 +695,147 @@
     return data;
   }
 
+  function isLocalhostClient() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("remote") === "1") return false;
+    if (params.get("remote") === "0") return true;
+    const host = (window.location.hostname || "").toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  }
+
+  function lruSet(map, key, value, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+      const oldestKey = map.keys().next().value;
+      map.delete(oldestKey);
+    }
+  }
+
+  function lruGet(map, key) {
+    if (!map.has(key)) return null;
+    const val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  function fileVersionTag(filename) {
+    const entry = app.files.find((f) => f.name === filename);
+    return entry ? `${entry.mtime_ns || 0}-${entry.size || 0}` : "0";
+  }
+
+  function previewUrl(filename, tier) {
+    const v = fileVersionTag(filename);
+    const dim = tier === "thumb" ? 640 : (app.previewMaxDim || 2048);
+    return `/api/files/${encodeURIComponent(filename)}/preview?tier=${tier}&max_dim=${dim}&v=${encodeURIComponent(v)}`;
+  }
+
+  function fetchFileInfoCached(filename, forceRefresh = false) {
+    const key = `${app.workDir}|${filename}|${fileVersionTag(filename)}`;
+    if (!forceRefresh) {
+      const cached = lruGet(app.infoCache, key);
+      if (cached) return Promise.resolve(cached);
+    }
+    const inflightKey = `info|${key}`;
+    if (!forceRefresh && app.inflightLoads.has(inflightKey)) {
+      return app.inflightLoads.get(inflightKey);
+    }
+    const p = apiJson(`/api/files/${encodeURIComponent(filename)}/info`)
+      .then((payload) => {
+        lruSet(app.infoCache, key, payload, 48);
+        return payload;
+      })
+      .finally(() => {
+        app.inflightLoads.delete(inflightKey);
+      });
+    app.inflightLoads.set(inflightKey, p);
+    return p;
+  }
+
+  function loadImageTierCached(filename, tier) {
+    const v = fileVersionTag(filename);
+    const cacheMap = tier === "thumb" ? app.thumbImgCache : app.fullImgCache;
+    const maxItems = tier === "thumb" ? 48 : 16;
+    const key = `${app.workDir}|${filename}|${v}`;
+    const cached = lruGet(cacheMap, key);
+    if (cached) return Promise.resolve(cached);
+
+    const inflightKey = `img|${tier}|${key}`;
+    if (app.inflightLoads.has(inflightKey)) {
+      return app.inflightLoads.get(inflightKey);
+    }
+
+    const p = new Promise((resolve, reject) => {
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        lruSet(cacheMap, key, img, maxItems);
+        resolve(img);
+      };
+      img.onerror = () => reject(new Error(`Failed to decode ${tier} preview for ${filename}`));
+      img.src = previewUrl(filename, tier);
+    }).finally(() => {
+      app.inflightLoads.delete(inflightKey);
+    });
+
+    app.inflightLoads.set(inflightKey, p);
+    return p;
+  }
+
+  // Preload previous 2 + next 5 photos (closest forward first: +1, +2, -1, +3, +4, +5, -2).
+  // Remote clients preload lightweight thumbnails only; localhost preloads full previews.
+  function schedulePreloadWindow(centerIdx) {
+    app.preloadSession += 1;
+    const session = app.preloadSession;
+    const offsets = [1, 2, -1, 3, 4, 5, -2];
+    const preloadTier = app.isRemote ? "thumb" : "full";
+    const tasks = [];
+
+    for (const off of offsets) {
+      const idx = centerIdx + off;
+      if (idx < 0 || idx >= app.filteredFiles.length) continue;
+      const fname = app.filteredFiles[idx].name;
+      tasks.push({ fname, tier: preloadTier, session });
+    }
+
+    app.preloadPending = tasks;
+    pumpPreloadQueue();
+  }
+
+  function pumpPreloadQueue() {
+    const MAX_CONCURRENT = 2;
+    while (app.preloadActive < MAX_CONCURRENT && app.preloadPending.length > 0) {
+      const task = app.preloadPending.shift();
+      if (!task || task.session !== app.preloadSession) continue;
+
+      app.preloadActive += 1;
+      Promise.all([
+        fetchFileInfoCached(task.fname).catch(() => null),
+        loadImageTierCached(task.fname, task.tier).catch(() => null),
+      ]).finally(() => {
+        app.preloadActive = Math.max(0, app.preloadActive - 1);
+        if (task.session === app.preloadSession) {
+          pumpPreloadQueue();
+        }
+      });
+    }
+  }
+
   function applyStatePayload(data, selectFirst = false) {
+    const workDirChanged = app.workDir && app.workDir !== data.work_dir;
     app.workDir = data.work_dir;
     app.outputDir = data.output_dir;
     app.mode = data.mode;
+    app.previewMaxDim = data.preview_max_dim || 2048;
+    app.isRemote = !isLocalhostClient() || !!data.is_remote;
+    if (workDirChanged) {
+      app.infoCache.clear();
+      app.thumbImgCache.clear();
+      app.fullImgCache.clear();
+      app.preloadSession += 1;
+      app.preloadPending = [];
+    }
     if (data.dng_save) {
       app.dngSave = { ...app.dngSave, ...data.dng_save };
       els.optLosslessComp.checked = !!app.dngSave.lossless_compression;
@@ -705,8 +851,9 @@
 
     if (data.capabilities) {
       const c = data.capabilities;
+      const netTag = app.isRemote ? "Remote (Thumb→HD)" : "Local";
       els.codecStatus.textContent =
-        `Adobe DNG Conv=${c.adobe_dng_converter ? "OK" : "Builtin"} · ` +
+        `${netTag} · Adobe DNG Conv=${c.adobe_dng_converter ? "OK" : "Builtin"} · ` +
         `imagecodecs=${c.imagecodecs ? "OK" : "NO"} · rawpy=${c.rawpy ? "OK" : "NO"}`;
     }
     if (data.queue) {
@@ -831,6 +978,7 @@
     }
 
     app.navToken += 1;
+    const myNavToken = app.navToken;
     app.currentIndex = idx;
     const filename = app.filteredFiles[idx].name;
     app.currentFilename = filename;
@@ -840,12 +988,21 @@
     syncCoordInputs();
     renderFileList();
 
-    setOverlayMsg(`Loading ${filename}…`);
-    setStatus(`Loading ${filename}…`);
+    // Pause background preloads while the actively selected image loads
+    app.preloadSession += 1;
+    app.preloadPending = [];
+
+    const verKey = `${app.workDir}|${filename}|${fileVersionTag(filename)}`;
+    const hasCachedFull = app.fullImgCache.has(verKey);
+    const hasCachedThumb = app.thumbImgCache.has(verKey);
+    if (!hasCachedFull && !hasCachedThumb) {
+      setOverlayMsg(`Loading ${filename}…`);
+      setStatus(`Loading ${filename}…`);
+    }
 
     try {
-      const infoPayload = await apiJson(`/api/files/${encodeURIComponent(filename)}/info`);
-      if (app.currentFilename !== filename) return;
+      const infoPayload = await fetchFileInfoCached(filename);
+      if (app.navToken !== myNavToken || app.currentFilename !== filename) return;
       app.currentInfo = infoPayload.info;
       app.fullWidth = infoPayload.info.display_width;
       app.fullHeight = infoPayload.info.display_height;
@@ -858,25 +1015,68 @@
         app.lastCommittedCrop = app.cropRect ? { ...app.cropRect } : null;
         syncCoordInputs();
       }
+      const note = app.cropRect ? " (restored previous crop)" : " — Drag on image to crop";
 
-      const img = new Image();
-      img.onload = () => {
-        if (app.currentFilename !== filename) return;
-        app.previewImg = img;
+      // Fast path: full preview is already cached in memory (0 ms!)
+      const cachedFull = lruGet(app.fullImgCache, verKey);
+      if (cachedFull) {
+        app.previewImg = cachedFull;
         setOverlayMsg("");
         fitToWindow();
-        const note = app.cropRect ? " (restored previous crop)" : " — Drag on image to crop";
         setStatus(
           `Loaded ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)})${note}`
         );
-      };
-      img.onerror = () => {
-        if (app.currentFilename !== filename) return;
-        setOverlayMsg(`Failed to decode preview for ${filename}`);
-        setStatus(`Preview load failed for ${filename}`);
-      };
-      img.src = `/api/files/${encodeURIComponent(filename)}/preview?max_dim=2048&t=${Date.now()}`;
+        schedulePreloadWindow(idx);
+        return;
+      }
+
+      // Remote access (non-localhost): display lightweight thumbnail first, then upgrade to HD
+      if (app.isRemote) {
+        let showedThumb = false;
+        try {
+          const thumbImg = await loadImageTierCached(filename, "thumb");
+          if (app.navToken !== myNavToken || app.currentFilename !== filename) return;
+          app.previewImg = thumbImg;
+          setOverlayMsg("");
+          fitToWindow();
+          showedThumb = true;
+          setStatus(
+            `Preview thumbnail ${filename} (${app.fullWidth}×${app.fullHeight}) — Loading HD…`
+          );
+        } catch (_thumbErr) {
+          // Fall through directly to full preview
+        }
+
+        // Now fetch full-resolution preview for this selected photo and hot-swap seamlessly
+        const fullImg = await loadImageTierCached(filename, "full");
+        if (app.navToken !== myNavToken || app.currentFilename !== filename) return;
+        app.previewImg = fullImg;
+        setOverlayMsg("");
+        if (showedThumb) {
+          // Preserve user's current zoom, pan, and crop selection during HD upgrade!
+          redraw();
+        } else {
+          fitToWindow();
+        }
+        setStatus(
+          `Loaded HD ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)})${note}`
+        );
+        schedulePreloadWindow(idx);
+        return;
+      }
+
+      // Localhost access: load full preview directly, then preload [-2..+5] full previews
+      const fullImg = await loadImageTierCached(filename, "full");
+      if (app.navToken !== myNavToken || app.currentFilename !== filename) return;
+      app.previewImg = fullImg;
+      setOverlayMsg("");
+      fitToWindow();
+      setStatus(
+        `Loaded ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)})${note}`
+      );
+      schedulePreloadWindow(idx);
     } catch (err) {
+      if (app.navToken !== myNavToken) return;
       setOverlayMsg(`Error loading ${filename}:\n${err.message}`);
       setStatus(`Error: ${err.message}`);
     }
@@ -953,7 +1153,7 @@
     }
 
     if (currentFileFinished && app.currentFilename) {
-      apiJson(`/api/files/${encodeURIComponent(app.currentFilename)}/info`)
+      fetchFileInfoCached(app.currentFilename, true)
         .then((infoPayload) => {
           if (app.currentFilename === infoPayload.info.filename) {
             renderInfoCard(infoPayload.info, infoPayload.next_output_name);
@@ -1130,9 +1330,7 @@
       closeDirModal();
       applyStatePayload(data, wasWork);
       if (!wasWork && app.currentFilename) {
-        const infoPayload = await apiJson(
-          `/api/files/${encodeURIComponent(app.currentFilename)}/info`
-        );
+        const infoPayload = await fetchFileInfoCached(app.currentFilename, true);
         renderInfoCard(infoPayload.info, infoPayload.next_output_name);
       }
       showToast(
@@ -1166,9 +1364,7 @@
       });
       applyStatePayload(data, false);
       if (app.currentFilename) {
-        const infoPayload = await apiJson(
-          `/api/files/${encodeURIComponent(app.currentFilename)}/info`
-        );
+        const infoPayload = await fetchFileInfoCached(app.currentFilename, true);
         renderInfoCard(infoPayload.info, infoPayload.next_output_name);
       }
       showToast(`Save folder set to ${data.output_dir}`, "success");
@@ -1467,7 +1663,10 @@
 
   async function refreshState(selectFirst = false) {
     try {
-      const data = await apiJson("/api/state");
+      app.infoCache.clear();
+      const params = new URLSearchParams(window.location.search);
+      const q = params.has("remote") ? `?remote=${encodeURIComponent(params.get("remote"))}` : "";
+      const data = await apiJson(`/api/state${q}`);
       applyStatePayload(data, selectFirst);
     } catch (err) {
       showToast(`Failed to load workspace state: ${err.message}`, "error");

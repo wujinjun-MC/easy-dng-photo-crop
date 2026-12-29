@@ -32,18 +32,38 @@ class TestWebApi(unittest.TestCase):
             self.assertEqual(home.status_code, 200)
             self.assertIn(b"Easy DNG Crop", home.data)
 
-            # State listing
+            # State listing (localhost default + remote detection + mtime_ns)
             state = client.get("/api/state").get_json()
             self.assertEqual([f["name"] for f in state["files"]], ["alpha.dng", "beta_hdr.dng"])
             self.assertEqual(state["mode"], "physical")
+            self.assertFalse(state["is_remote"])
+            self.assertGreater(state["files"][0]["mtime_ns"], 0)
+
+            remote_state = client.get(
+                "/api/state",
+                environ_base={"REMOTE_ADDR": "192.168.1.42"},
+            ).get_json()
+            self.assertTrue(remote_state["is_remote"])
 
             # Info endpoint
             info_res = client.get("/api/files/beta_hdr.dng/info").get_json()
             self.assertTrue(info_res["info"]["hdr_info"]["is_float_hdr"])
             self.assertEqual(info_res["next_output_name"], "beta_hdr-01.dng")
 
-            # Preview endpoint
-            prev_res = client.get("/api/files/beta_hdr.dng/preview?max_dim=512")
+            # Preview endpoint: tier=thumb & tier=full + ETag 304 caching
+            thumb_res = client.get("/api/files/beta_hdr.dng/preview?tier=thumb")
+            self.assertEqual(thumb_res.status_code, 200)
+            self.assertEqual(thumb_res.mimetype, "image/jpeg")
+            self.assertTrue(thumb_res.data.startswith(b"\xff\xd8"))
+            thumb_etag = thumb_res.headers.get("ETag")
+            self.assertIsNotNone(thumb_etag)
+            thumb_304 = client.get(
+                "/api/files/beta_hdr.dng/preview?tier=thumb",
+                headers={"If-None-Match": thumb_etag},
+            )
+            self.assertEqual(thumb_304.status_code, 304)
+
+            prev_res = client.get("/api/files/beta_hdr.dng/preview?tier=full&max_dim=512")
             self.assertEqual(prev_res.status_code, 200)
             self.assertEqual(prev_res.mimetype, "image/jpeg")
             self.assertTrue(prev_res.data.startswith(b"\xff\xd8"))
