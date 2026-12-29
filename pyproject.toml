@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dng-crop"
+version = "0.1.0"
+description = "Easy-to-use lossless .dng photo cropping tool with HDR preservation, Python GUI, and WebUI"
+requires-python = ">=3.11"
+dependencies = [
+    "tifffile>=2024.1.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "opencv-python>=4.9.0",
+    "flask>=3.0.0",
+]
+
+[project.optional-dependencies]
+codecs = [
+    "imagecodecs>=2024.1.0",
+    "rawpy>=0.20.0",
+]
+
+[project.scripts]
+dng-crop = "dng_crop.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
