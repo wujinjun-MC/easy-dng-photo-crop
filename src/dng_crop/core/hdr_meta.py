@@ -6,6 +6,7 @@ import re
 import struct
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from .geometry import scale_rect_proportionally
@@ -144,12 +145,35 @@ def detect_hdr_info(doc: TiffDocument, raw_ifd: TiffIfd) -> HdrInfo:
     )
 
 
+def _bilinear_sample_grid(
+    grid: np.ndarray,
+    gv: float,
+    gh: float,
+) -> np.ndarray:
+    """Bilinearly sample a (V, H, C) float32 grid at continuous indices (gv, gh)."""
+    pv, ph = grid.shape[:2]
+    gv_c = max(0.0, min(float(pv - 1), gv))
+    gh_c = max(0.0, min(float(ph - 1), gh))
+    v0 = min(pv - 1, int(math.floor(gv_c)))
+    h0 = min(ph - 1, int(math.floor(gh_c)))
+    v1 = min(pv - 1, v0 + 1)
+    h1 = min(ph - 1, h0 + 1)
+    fv = gv_c - v0
+    fh = gh_c - h0
+    top_val = grid[v0, h0] * (1.0 - fh) + grid[v0, h1] * fh
+    bot_val = grid[v1, h0] * (1.0 - fh) + grid[v1, h1] * fh
+    return top_val * (1.0 - fv) + bot_val * fv
+
+
 def remap_profile_gain_table_map(
     blob: bytes,
     old_active_area: tuple[int, int, int, int],
     new_slice_rect: tuple[int, int, int, int],
 ) -> bytes:
     """Remap DNG 1.6 ProfileGainTableMap (tag 52525) to a cropped ActiveArea.
+
+    Resamples the gain table cleanly onto [0.0, 1.0] so MapOriginV/H are always
+    strictly non-negative (0.0) for full Adobe Camera Raw / DNG SDK compliance.
 
     old_active_area: (top, left, bottom, right) in full raw coords.
     new_slice_rect: (x0, y0, x1, y1) in full raw coords.
@@ -168,6 +192,11 @@ def remap_profile_gain_table_map(
     if expected_count <= 0 or len(table_bytes) < expected_count * 4:
         return blob
 
+    orig_grid = np.frombuffer(
+        table_bytes[: expected_count * 4],
+        dtype=">f4",
+    ).astype(np.float32).reshape((points_v, points_h, points_n))
+
     aa_top, aa_left, aa_bottom, aa_right = old_active_area
     old_w = float(max(1, aa_right - aa_left))
     old_h = float(max(1, aa_bottom - aa_top))
@@ -178,60 +207,34 @@ def remap_profile_gain_table_map(
     dx = float(rx0 - aa_left)
     dy = float(ry0 - aa_top)
 
-    new_origin_h = (origin_h * old_w - dx) / new_w
-    new_spacing_h = spacing_h * (old_w / new_w)
-    new_origin_v = (origin_v * old_h - dy) / new_h
-    new_spacing_v = spacing_v * (old_h / new_h)
+    new_origin_v = 0.0
+    new_origin_h = 0.0
+    new_spacing_v = (1.0 / (points_v - 1)) if points_v > 1 else 1.0
+    new_spacing_h = (1.0 / (points_h - 1)) if points_h > 1 else 1.0
 
-    # Optionally trim grid rows/cols outside [0, 1] while keeping 1-cell border margin
-    # for exact bilinear interpolation at cropped edges.
-    if points_v > 2 and new_spacing_v > 0:
-        v_start = max(0, int(math.floor((0.0 - new_origin_v) / new_spacing_v)) - 1)
-        v_end = min(
-            points_v - 1,
-            int(math.ceil((1.0 - new_origin_v) / new_spacing_v)) + 1,
-        )
-        if v_end <= v_start:
-            v_start, v_end = 0, points_v - 1
-    else:
-        v_start, v_end = 0, points_v - 1
-
-    if points_h > 2 and new_spacing_h > 0:
-        h_start = max(0, int(math.floor((0.0 - new_origin_h) / new_spacing_h)) - 1)
-        h_end = min(
-            points_h - 1,
-            int(math.ceil((1.0 - new_origin_h) / new_spacing_h)) + 1,
-        )
-        if h_end <= h_start:
-            h_start, h_end = 0, points_h - 1
-    else:
-        h_start, h_end = 0, points_h - 1
-
-    sub_v = v_end - v_start + 1
-    sub_h = h_end - h_start + 1
-    adj_origin_v = new_origin_v + v_start * new_spacing_v
-    adj_origin_h = new_origin_h + h_start * new_spacing_h
-
-    row_stride = points_h * points_n * 4
-    cell_stride = points_n * 4
-    sub_table = bytearray()
-    for v_idx in range(v_start, v_end + 1):
-        row_start = v_idx * row_stride + h_start * cell_stride
-        row_end = row_start + sub_h * cell_stride
-        sub_table.extend(table_bytes[row_start:row_end])
+    resampled = np.empty((points_v, points_h, points_n), dtype=np.float32)
+    for vi in range(points_v):
+        v_new = vi * new_spacing_v if points_v > 1 else 0.5
+        v_old = (dy + v_new * new_h) / old_h
+        gv = ((v_old - origin_v) / spacing_v) if spacing_v > 0 else 0.0
+        for hi in range(points_h):
+            u_new = hi * new_spacing_h if points_h > 1 else 0.5
+            u_old = (dx + u_new * new_w) / old_w
+            gh = ((u_old - origin_h) / spacing_h) if spacing_h > 0 else 0.0
+            resampled[vi, hi] = _bilinear_sample_grid(orig_grid, gv, gh)
 
     header = struct.pack(
         ">IIddddI5f",
-        sub_v,
-        sub_h,
+        points_v,
+        points_h,
         new_spacing_v,
         new_spacing_h,
-        adj_origin_v,
-        adj_origin_h,
+        new_origin_v,
+        new_origin_h,
         points_n,
         *weights,
     )
-    return header + bytes(sub_table)
+    return header + resampled.astype(">f4").tobytes()
 
 
 def _remap_gain_map_opcode(
@@ -239,7 +242,7 @@ def _remap_gain_map_opcode(
     old_active_area: tuple[int, int, int, int],
     new_slice_rect: tuple[int, int, int, int],
 ) -> bytes | None:
-    """Remap DNG Opcode 9 (GainMap) to cropped ActiveArea coords."""
+    """Remap DNG Opcode 9 (GainMap) preserving RowPitch/ColPitch CFA phase & [0, 1] bounds."""
     # Fixed header: 8*uint32 (32) + 2*uint32 (8) + 4*float64 (32) + 1*uint32 (4) = 76 bytes
     if len(params) < 76:
         return params
@@ -269,8 +272,22 @@ def _remap_gain_map_opcode(
     crop_bottom = ry1 - aa_top
     crop_right = rx1 - aa_left
 
-    inter_top = max(top, crop_top)
-    inter_left = max(left, crop_left)
+    # Preserve exact AreaSpec pitch phase: (row - top) % row_pitch == 0,
+    # so per-channel Bayer GainMaps (R/G1/G2/B with pitch 2x2) stay locked to their channel!
+    rp = max(1, row_pitch)
+    cp = max(1, col_pitch)
+    if crop_top > top:
+        rem_v = (crop_top - top) % rp
+        inter_top = crop_top if rem_v == 0 else crop_top + (rp - rem_v)
+    else:
+        inter_top = top
+
+    if crop_left > left:
+        rem_h = (crop_left - left) % cp
+        inter_left = crop_left if rem_h == 0 else crop_left + (cp - rem_h)
+    else:
+        inter_left = left
+
     inter_bottom = min(bottom, crop_bottom)
     inter_right = min(right, crop_right)
     if inter_bottom <= inter_top or inter_right <= inter_left:
@@ -280,18 +297,40 @@ def _remap_gain_map_opcode(
     old_rect_w = float(max(1, right - left))
     new_rect_h = float(inter_bottom - inter_top)
     new_rect_w = float(inter_right - inter_left)
-    shift_y = float(inter_top - top)
-    shift_x = float(inter_left - left)
-
-    new_origin_v = (map_origin_v * old_rect_h - shift_y) / new_rect_h
-    new_spacing_v = map_spacing_v * (old_rect_h / new_rect_h)
-    new_origin_h = (map_origin_h * old_rect_w - shift_x) / new_rect_w
-    new_spacing_h = map_spacing_h * (old_rect_w / new_rect_w)
 
     new_top = inter_top - crop_top
     new_left = inter_left - crop_left
     new_bottom = inter_bottom - crop_top
     new_right = inter_right - crop_left
+
+    expected_count = map_points_v * map_points_h * map_planes
+    table_bytes = params[76:]
+    if expected_count <= 0 or len(table_bytes) < expected_count * 4:
+        return params
+
+    orig_grid = np.frombuffer(
+        table_bytes[: expected_count * 4],
+        dtype=">f4",
+    ).astype(np.float32).reshape((map_points_v, map_points_h, map_planes))
+
+    # Resample onto [0.0, 1.0] so MapOriginV/H are always 0.0 (>= 0) for Adobe DNG SDK compliance
+    new_origin_v = 0.0
+    new_origin_h = 0.0
+    new_spacing_v = (1.0 / (map_points_v - 1)) if map_points_v > 1 else 1.0
+    new_spacing_h = (1.0 / (map_points_h - 1)) if map_points_h > 1 else 1.0
+
+    resampled = np.empty((map_points_v, map_points_h, map_planes), dtype=np.float32)
+    for vi in range(map_points_v):
+        v_new = vi * new_spacing_v if map_points_v > 1 else 0.5
+        row_old = inter_top + v_new * new_rect_h
+        v_old = (row_old - top) / old_rect_h
+        gv = ((v_old - map_origin_v) / map_spacing_v) if map_spacing_v > 0 else 0.0
+        for hi in range(map_points_h):
+            u_new = hi * new_spacing_h if map_points_h > 1 else 0.5
+            col_old = inter_left + u_new * new_rect_w
+            u_old = (col_old - left) / old_rect_w
+            gh = ((u_old - map_origin_h) / map_spacing_h) if map_spacing_h > 0 else 0.0
+            resampled[vi, hi] = _bilinear_sample_grid(orig_grid, gv, gh)
 
     header = struct.pack(
         ">IIIIIIIIIIddddI",
@@ -311,7 +350,7 @@ def _remap_gain_map_opcode(
         new_origin_h,
         map_planes,
     )
-    return header + params[76:]
+    return header + resampled.astype(">f4").tobytes()
 
 
 def _max_corner_dist(width: float, height: float, cx_px: float, cy_px: float) -> float:

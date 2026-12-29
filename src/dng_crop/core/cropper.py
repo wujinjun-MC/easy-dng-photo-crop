@@ -41,6 +41,7 @@ from .tiff_dng import (
     TAG_IMAGE_WIDTH,
     TAG_MASKED_AREAS,
     TAG_MODEL,
+    TAG_NEW_RAW_IMAGE_DIGEST,
     TAG_OPCODE_LIST_1,
     TAG_OPCODE_LIST_2,
     TAG_OPCODE_LIST_3,
@@ -49,6 +50,7 @@ from .tiff_dng import (
     TAG_PLANAR_CONFIG,
     TAG_PREDICTOR,
     TAG_PROFILE_GAIN_TABLE_MAP,
+    TAG_RAW_IMAGE_DIGEST,
     TAG_ROWS_PER_STRIP,
     TAG_SAMPLE_FORMAT,
     TAG_SAMPLES_PER_PIXEL,
@@ -713,6 +715,11 @@ def _execute_physical_crop(
     )
     raw_ifd.remove_tag(TAG_DEFAULT_USER_CROP)
     raw_ifd.remove_tag(TAG_MASKED_AREAS)
+    # Remove stale raw pixel MD5 digests so Adobe Camera Raw / Photoshop
+    # does not flag physically cropped pixels as "damaged".
+    for digest_ifd in (raw_ifd, doc.ifd0):
+        digest_ifd.remove_tag(TAG_RAW_IMAGE_DIGEST)
+        digest_ifd.remove_tag(TAG_NEW_RAW_IMAGE_DIGEST)
     _slice_black_level_deltas(raw_ifd, doc.endian, info.active_area, slice_rect)
 
     # 4. Preserve & remap HDR luminance metadata

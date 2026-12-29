@@ -92,10 +92,15 @@ class TestHdrMeta(unittest.TestCase):
         ops = parse_opcode_list(new_blob)
         self.assertEqual(len(ops), 2)
 
-        # Check GainMap rect & grid equivalence
+        # Check GainMap rect & non-negative [0, 1] resampled origin
         new_gm = ops[0][3]
         top, left, bottom, right = struct.unpack_from(">IIII", new_gm, 0)
         self.assertEqual((top, left, bottom, right), (0, 0, 140, 170))
+        _, _, sv, sh, ov, oh = struct.unpack_from(">IIdddd", new_gm, 32)
+        self.assertGreaterEqual(ov, 0.0)
+        self.assertGreaterEqual(oh, 0.0)
+        self.assertGreater(sv, 0.0)
+        self.assertGreater(sh, 0.0)
 
         # Check FixVignetteRadial gain equivalence at physical pixels inside crop
         new_vig = ops[1][3]
@@ -103,6 +108,65 @@ class TestHdrMeta(unittest.TestCase):
             val_old = _eval_vignette(vig_params, px, py, 300.0, 200.0)
             val_new = _eval_vignette(new_vig, px - 50.0, py - 30.0, 170.0, 140.0)
             self.assertAlmostEqual(val_old, val_new, places=6)
+
+    def test_four_channel_bayer_gainmap_preserves_pitch_phase_and_values(self) -> None:
+        """Regression test: 4-channel Bayer GainMaps (pitch 2x2) must keep R/G1/G2/B phase."""
+        old_aa = (0, 0, 3072, 4096)
+        new_slice = (48, 64, 4048, 3072)  # crop_left=48 (even), crop_top=64 (even)
+
+        def make_channel_gm(top: int, left: int, base_gain: float) -> bytes:
+            pv, ph = 5, 5
+            hdr = struct.pack(
+                ">IIIIIIIIIIddddI",
+                top,
+                left,
+                3072,
+                4096,
+                0,
+                1,
+                2,
+                2,
+                pv,
+                ph,
+                1.0 / (pv - 1),
+                1.0 / (ph - 1),
+                0.0,
+                0.0,
+                1,
+            )
+            gains = [base_gain + 0.2 * v + 0.1 * h for v in range(pv) for h in range(ph)]
+            return hdr + struct.pack(f">{len(gains)}f", *gains)
+
+        blob = pack_opcode_list(
+            [
+                (OPCODE_GAIN_MAP, 0x01030000, 0, make_channel_gm(0, 0, 1.0)),  # R
+                (OPCODE_GAIN_MAP, 0x01030000, 0, make_channel_gm(0, 1, 2.0)),  # G1
+                (OPCODE_GAIN_MAP, 0x01030000, 0, make_channel_gm(1, 0, 3.0)),  # G2
+                (OPCODE_GAIN_MAP, 0x01030000, 0, make_channel_gm(1, 1, 4.0)),  # B
+            ]
+        )
+
+        new_blob, warnings = remap_opcode_list(blob, old_aa, new_slice)
+        self.assertEqual(warnings, [])
+        ops = parse_opcode_list(new_blob)
+        self.assertEqual(len(ops), 4)
+
+        expected_phases = [(0, 0), (0, 1), (1, 0), (1, 1)]
+        for idx, (exp_t, exp_l) in enumerate(expected_phases):
+            params = ops[idx][3]
+            t, l, b, r, _, _, rp, cp, pv, ph, sv, sh, ov, oh, mp = struct.unpack_from(
+                ">IIIIIIIIIIddddI",
+                params,
+                0,
+            )
+            self.assertEqual((t, l), (exp_t, exp_l), msg=f"Channel {idx} phase corrupted")
+            self.assertEqual((rp, cp), (2, 2))
+            self.assertEqual(ov, 0.0)
+            self.assertEqual(oh, 0.0)
+            self.assertAlmostEqual(sv, 1.0 / (pv - 1), places=6)
+            self.assertAlmostEqual(sh, 1.0 / (ph - 1), places=6)
+            self.assertEqual(b, 3008)
+            self.assertEqual(r, 4000)
 
     def test_strip_xmp_crop_preserves_hdrgm(self) -> None:
         raw_xmp = (

@@ -8,4 +8,5 @@ build/
 venv/
 .pytest_cache/
 crop/
+sample/
 *.tmp

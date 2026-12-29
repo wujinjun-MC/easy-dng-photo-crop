@@ -200,6 +200,37 @@ class TestCropper(unittest.TestCase):
             self.assertEqual(res_meta.output_path.name, "big_endian-02.dng")
             self.assertTrue(np.array_equal(_read_raw_page_array(res_meta.output_path), orig_raw))
 
+    def test_physical_crop_removes_stale_raw_image_digests(self) -> None:
+        """Regression test: stale NewRawImageDigest/RawImageDigest triggers Adobe ACR 'damaged' error."""
+        from dng_crop.core.tiff_dng import (
+            TAG_NEW_RAW_IMAGE_DIGEST,
+            TAG_RAW_IMAGE_DIGEST,
+            TYPE_BYTE,
+            parse_dng,
+            serialize_full_dng,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            src_path, _ = create_bayer_cfa_dng(work / "with_digest.dng")
+            doc = parse_dng(src_path, load_payloads=True)
+            doc.ifd0.set_tag(TAG_RAW_IMAGE_DIGEST, TYPE_BYTE, tuple(range(16)), doc.endian)
+            doc.ifd0.set_tag(TAG_NEW_RAW_IMAGE_DIGEST, TYPE_BYTE, tuple(range(16)), doc.endian)
+            src_path.write_bytes(serialize_full_dng(doc))
+
+            rect = CropRect(x=10, y=10, width=60, height=40)
+            # Physical mode MUST strip stale digests
+            res_phys = crop_dng(src_path, rect, out_dir, CropMode.PHYSICAL)
+            doc_phys = parse_dng(res_phys.output_path)
+            self.assertIsNone(doc_phys.ifd0.get_tag(TAG_RAW_IMAGE_DIGEST))
+            self.assertIsNone(doc_phys.ifd0.get_tag(TAG_NEW_RAW_IMAGE_DIGEST))
+
+            # Metadata mode keeps raw pixels untouched so digests remain valid
+            res_meta = crop_dng(src_path, rect, out_dir, CropMode.METADATA)
+            doc_meta = parse_dng(res_meta.output_path)
+            self.assertIsNotNone(doc_meta.ifd0.get_tag(TAG_NEW_RAW_IMAGE_DIGEST))
+
     def test_jpegxl_linear_hdr_physical_crop_lossless(self) -> None:
         try:
             import imagecodecs
