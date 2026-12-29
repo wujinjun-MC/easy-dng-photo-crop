@@ -77,6 +77,23 @@ class TestWebApi(unittest.TestCase):
             self.assertEqual(crop2["result"]["output_filename"], "beta_hdr-02.dng")
             self.assertEqual(crop2["saved_count"], 2)
 
+            # Async enqueue endpoint (/api/crop/enqueue -> 202 + /api/queue)
+            enq_res = client.post(
+                "/api/crop/enqueue",
+                json={
+                    "filename": "beta_hdr.dng",
+                    "rect": {"x": 5, "y": 5, "width": 40, "height": 30},
+                    "mode": "physical",
+                    "dng_save": {"backend": "builtin", "jpeg_preview": "none", "embed_fast_load_data": False},
+                },
+            )
+            self.assertEqual(enq_res.status_code, 202)
+            self.assertTrue(app.config["DNG_STATE"].save_queue.wait_idle(timeout=10.0))
+            q_data = client.get("/api/queue").get_json()
+            self.assertEqual(q_data["queue"]["pending_count"], 0)
+            self.assertEqual(q_data["queue"]["total_completed"], 1)
+            self.assertEqual(q_data["saved_counts"]["beta_hdr.dng"], 3)
+
             # Directory browser API
             fs_res = client.get(f"/api/fs/list?path={work}").get_json()
             self.assertEqual(fs_res["dng_count"], 2)

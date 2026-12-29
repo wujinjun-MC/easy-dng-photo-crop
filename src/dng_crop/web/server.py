@@ -16,6 +16,7 @@ from ..core.cropper import crop_dng, get_codec_capabilities, inspect_dng
 from ..core.models import CropMode, CropRect, DngSaveOptions
 from ..core.naming import DEFAULT_CROP_SUBDIR, get_next_output_path, scan_dng_files
 from ..core.preview import PreviewCache
+from ..core.save_queue import AsyncSaveQueue, SaveJob
 
 
 @dataclass
@@ -28,6 +29,7 @@ class WebState:
     mode: CropMode
     dng_save: DngSaveOptions
     app_config: AppConfig
+    save_queue: AsyncSaveQueue
     saved_counts: dict[str, int] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -89,6 +91,7 @@ def _serialize_state(state: WebState) -> dict[str, Any]:
         "dng_save": dng_save.to_dict(),
         "config_path": config_path,
         "capabilities": get_codec_capabilities(dng_save.adobe_dng_converter_path),
+        "queue": state.save_queue.snapshot(),
         "files": file_entries,
     }
 
@@ -114,6 +117,16 @@ def create_app(
     )
     resolved_mode = default_mode if default_mode is not None else cfg.crop_mode
 
+    state_holder: list[WebState] = []
+
+    def _on_job_update(job: SaveJob) -> None:
+        if job.status == "done" and job.result is not None and state_holder:
+            st = state_holder[0]
+            key = str(job.result.input_path.resolve())
+            with st.lock:
+                st.saved_counts[key] = st.saved_counts.get(key, 0) + 1
+
+    save_queue = AsyncSaveQueue(on_job_update=_on_job_update)
     state = WebState(
         work_dir=resolved_work,
         output_dir=resolved_out,
@@ -121,7 +134,9 @@ def create_app(
         mode=resolved_mode,
         dng_save=cfg.dng_save,
         app_config=cfg,
+        save_queue=save_queue,
     )
+    state_holder.append(state)
     preview_cache = PreviewCache(max_items=16)
 
     app = Flask(
@@ -354,6 +369,74 @@ def create_app(
                 "saved_count": saved_cnt,
                 "next_output_name": next_out.name,
                 "next_output_path": str(next_out),
+            }
+        )
+
+    @app.post("/api/crop/enqueue")
+    def api_crop_enqueue() -> tuple[Response, int] | Response:
+        payload = request.get_json(silent=True) or {}
+        filename = str(payload.get("filename", ""))
+        rect_data = payload.get("rect")
+        mode_str = payload.get("mode")
+        opts_override = payload.get("dng_save")
+
+        if not isinstance(rect_data, dict):
+            return (jsonify({"error": "Missing or invalid 'rect' payload."}), 400)
+
+        with state.lock:
+            work_dir = state.work_dir
+            output_dir = state.output_dir
+            default_mode_val = state.mode
+            save_opts = state.dng_save
+
+        if isinstance(opts_override, dict):
+            merged = save_opts.to_dict()
+            merged.update(opts_override)
+            save_opts = DngSaveOptions.from_dict(merged)
+
+        file_path = _resolve_file_in_work_dir(work_dir, filename)
+        if file_path is None:
+            return (jsonify({"error": f"DNG file not found: {filename}"}), 404)
+
+        try:
+            mode = CropMode(mode_str) if mode_str else default_mode_val
+            rect = CropRect.from_dict(rect_data)
+        except Exception as exc:
+            return (jsonify({"error": f"Invalid crop parameters: {exc}"}), 400)
+
+        job = state.save_queue.enqueue(
+            input_path=file_path,
+            crop_rect=rect,
+            output_dir=output_dir,
+            mode=mode,
+            save_options=save_opts,
+        )
+        return (
+            jsonify(
+                {
+                    "job": job.to_dict(),
+                    "queue": state.save_queue.snapshot(),
+                }
+            ),
+            202,
+        )
+
+    @app.get("/api/queue")
+    def api_queue_status() -> Response:
+        with state.lock:
+            work_dir = state.work_dir
+            output_dir = state.output_dir
+            counts_by_path = dict(state.saved_counts)
+
+        files = scan_dng_files(work_dir, exclude_dir=output_dir)
+        saved_by_name = {
+            f.name: counts_by_path.get(str(f.resolve()), 0)
+            for f in files
+        }
+        return jsonify(
+            {
+                "queue": state.save_queue.snapshot(),
+                "saved_counts": saved_by_name,
             }
         )
 

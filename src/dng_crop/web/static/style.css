@@ -298,6 +298,22 @@ input:focus, .select:focus {
   white-space: nowrap;
 }
 
+.file-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.file-item-crop-mark {
+  font-size: 11px;
+  color: var(--accent-bright);
+}
+
+.file-item.active .file-item-crop-mark {
+  color: #ffffff;
+}
+
 .file-item-badge {
   font-size: 11px;
   padding: 1px 5px;
@@ -307,7 +323,23 @@ input:focus, .select:focus {
   flex-shrink: 0;
 }
 
-.file-item.active .file-item-badge {
+.file-item.active .file-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.file-item-crop-mark {
+  font-size: 11px;
+  color: var(--accent-bright);
+}
+
+.file-item.active .file-item-crop-mark {
+  color: #ffffff;
+}
+
+.file-item-badge {
   background: rgba(255, 255, 255, 0.22);
   color: #ffffff;
 }
@@ -459,6 +491,30 @@ input:focus, .select:focus {
   align-items: center;
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.status-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.queue-badge {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.queue-badge.idle {
+  background: #1a1f29;
+  color: #6b7280;
+}
+
+.queue-badge.busy {
+  background: var(--hdr-bg);
+  color: var(--hdr-text);
+  border: 1px solid #92400e;
 }
 
 .codec-status {

@@ -151,7 +151,10 @@
     <!-- Bottom Status Strip -->
     <div class="status-strip">
       <span id="status-text">Ready</span>
-      <span id="codec-status" class="codec-status"></span>
+      <div class="status-right">
+        <span id="queue-badge" class="queue-badge idle">Queue: Idle</span>
+        <span id="codec-status" class="codec-status"></span>
+      </div>
     </div>
   </div>
 
@@ -195,7 +198,10 @@
           <tr><td><kbd>↑ ↓ ← →</kbd></td><td>Move crop 1 px (<kbd>Shift</kbd> = 10 px); or prev/next photo if no crop</td></tr>
           <tr><td><kbd>Ctrl + ↑ ↓ ← →</kbd></td><td>Resize crop edge 1 px (<kbd>Ctrl+Shift</kbd> = 10 px)</td></tr>
           <tr><td><kbd>[</kbd> / <kbd>]</kbd> / <kbd>PgUp</kbd> / <kbd>PgDn</kbd></td><td>Previous / Next .dng photo</td></tr>
+          <tr><td><kbd>Ctrl+Alt+Wheel</kbd></td><td>Previous / Next .dng photo</td></tr>
           <tr><td><kbd>+</kbd> / <kbd>-</kbd> / <kbd>Wheel</kbd></td><td>Zoom in / Zoom out</td></tr>
+          <tr><td><kbd>Shift+Wheel</kbd></td><td>Pan canvas left / right</td></tr>
+          <tr><td><kbd>Alt+Wheel</kbd></td><td>Pan canvas up / down</td></tr>
           <tr><td><kbd>0</kbd> / <kbd>F</kbd></td><td>Fit image to viewport</td></tr>
           <tr><td><kbd>1</kbd></td><td>Zoom 100% (1:1 pixels)</td></tr>
           <tr><td><kbd>Space</kbd> + Drag / Middle Drag</td><td>Pan viewport</td></tr>

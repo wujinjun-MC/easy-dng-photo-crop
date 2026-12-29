@@ -22,6 +22,7 @@ from ..core.models import (
 )
 from ..core.naming import DEFAULT_CROP_SUBDIR, get_next_output_path, scan_dng_files
 from ..core.preview import PreviewCache
+from ..core.save_queue import AsyncSaveQueue, SaveJob
 from .canvas import CropCanvas
 
 _ASPECT_PRESETS: list[tuple[str, float | None]] = [
@@ -55,7 +56,10 @@ _SHORTCUT_HELP = """Keyboard Shortcuts
                           Or prev/next photo when no crop active
   Ctrl + Arrow Keys       Resize crop edge by 1 px (Shift: 10 px)
   [ / ]  or  PgUp / PgDn  Previous / Next .dng photo
+  Ctrl+Alt+Mouse Wheel    Previous / Next .dng photo
   + / -  or  Mouse Wheel  Zoom in / Zoom out
+  Shift+Mouse Wheel       Pan canvas left / right
+  Alt+Mouse Wheel         Pan canvas up / down
   0 / F                   Fit image to window
   1                       Zoom to 100% (1:1 pixels)
   Space + Drag / Mid-Drag Pan canvas
@@ -126,14 +130,16 @@ class DngCropApp:
         self.current_index: int = -1
         self.current_info: DngInfo | None = None
         self.saved_counts: dict[Path, int] = {}
+        self.remembered_crops: dict[Path, CropRect | None] = {}
         self.undo_stack: list[CropRect | None] = []
         self._last_committed_crop: CropRect | None = None
         self._preview_cache = PreviewCache(max_items=12)
         self._load_generation: int = 0
-        self._saving: bool = False
+        self._nav_generation: int = 0
         self._updating_spinboxes: bool = False
         self._aspect_swapped: bool = False
         self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self.save_queue = AsyncSaveQueue(on_job_update=self._on_queue_job_event_bg)
 
         # Tk variables
         self.var_work_dir = tk.StringVar(value=str(self.work_dir))
@@ -146,6 +152,7 @@ class DngCropApp:
         self.var_aspect = tk.StringVar(value=initial_aspect)
         self.var_zoom = tk.StringVar(value="Fit")
         self.var_status = tk.StringVar(value="Ready")
+        self.var_queue_status = tk.StringVar(value="Queue: Idle")
         self.var_next_name = tk.StringVar(value="Next output: —")
 
         # DNG save option Tk variables (loaded from YAML config)
@@ -172,6 +179,7 @@ class DngCropApp:
         self._configure_styles()
         self._build_layout()
         self._bind_shortcuts()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self.root.after(20, self._poll_ui_queue)
         self.refresh_file_list(select_first=True)
 
@@ -460,6 +468,7 @@ class DngCropApp:
             right_pane,
             on_crop_change=self._on_canvas_crop_change,
             on_zoom_change=self._on_canvas_zoom_change,
+            on_navigate_file=self.step_file,
         )
         self.canvas.pack(side="top", fill="both", expand=True)
 
@@ -526,6 +535,15 @@ class DngCropApp:
             font=("Segoe UI", 8),
         ).pack(side="left")
 
+        self.lbl_queue_status = ttk.Label(
+            status_bar,
+            textvariable=self.var_queue_status,
+            background="#14161a",
+            foreground="#6b7280",
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.lbl_queue_status.pack(side="right", padx=(12, 0))
+
         caps = get_codec_capabilities(self.app_config.dng_save.adobe_dng_converter_path)
         cap_text = (
             f"Adobe DNG Conv={'OK' if caps['adobe_dng_converter'] else 'Builtin'} · "
@@ -557,6 +575,10 @@ class DngCropApp:
         self.root.bind("<Delete>", self._on_delete_key)
         self.root.bind("<Prior>", lambda _e: self.step_file(-1))
         self.root.bind("<Next>", lambda _e: self.step_file(1))
+        self.root.bind(
+            "<Control-Alt-MouseWheel>",
+            lambda e: self.step_file(-1 if e.delta > 0 else 1),
+        )
         self.root.bind("<KeyPress-space>", self._on_space_down)
         self.root.bind("<KeyRelease-space>", self._on_space_up)
 
@@ -761,8 +783,15 @@ class DngCropApp:
     def _rebuild_listbox(self) -> None:
         self.file_listbox.delete(0, tk.END)
         for path in self.files:
-            cnt = self.saved_counts.get(path, 0)
-            prefix = f"✓({cnt}) " if cnt > 0 else "  "
+            resolved = path.resolve()
+            cnt = self.saved_counts.get(resolved, 0)
+            has_crop = self.remembered_crops.get(resolved) is not None
+            marks: list[str] = []
+            if cnt > 0:
+                marks.append(f"✓{cnt}")
+            if has_crop:
+                marks.append("✂")
+            prefix = f"[{' '.join(marks)}] " if marks else "  "
             self.file_listbox.insert(tk.END, f"{prefix}{path.name}")
 
     def _on_listbox_select(self, _event: tk.Event) -> None:
@@ -783,6 +812,11 @@ class DngCropApp:
     def select_file(self, index: int) -> None:
         if not (0 <= index < len(self.files)):
             return
+        # Remember current photo's crop rect before navigating away
+        if self.current_info is not None:
+            self.remembered_crops[self.current_info.path.resolve()] = self.canvas.get_crop_rect()
+
+        self._nav_generation += 1
         self.current_index = index
         self.file_listbox.selection_clear(0, tk.END)
         self.file_listbox.selection_set(index)
@@ -824,18 +858,23 @@ class DngCropApp:
             return
 
         self.current_info = info
+        remembered = self.remembered_crops.get(info.path.resolve())
         self.canvas.set_image(
             preview_image=image,  # type: ignore[arg-type]
             full_width=info.display_width,
             full_height=info.display_height,
             clear_crop=True,
+            initial_crop=remembered,
         )
+        restored = self.canvas.get_crop_rect()
+        self._last_committed_crop = restored
         self._apply_aspect_ratio()
         self._update_info_card(info)
-        self._sync_coord_vars(None)
+        self._sync_coord_vars(restored)
+        restored_note = " (restored previous crop)" if restored is not None else " — Drag on image to crop"
         self.var_status.set(
             f"Loaded {info.path.name} ({info.display_width}×{info.display_height}, "
-            f"{_format_size(info.file_size)}) — Drag on image to crop"
+            f"{_format_size(info.file_size)}){restored_note}"
         )
 
     def _update_info_card(self, info: DngInfo | None) -> None:
@@ -887,6 +926,14 @@ class DngCropApp:
 
     def _on_canvas_crop_change(self, rect: CropRect | None, final: bool) -> None:
         self._sync_coord_vars(rect)
+        if self.current_info is not None:
+            resolved = self.current_info.path.resolve()
+            prev_had = self.remembered_crops.get(resolved) is not None
+            self.remembered_crops[resolved] = rect
+            if final and prev_had != (rect is not None):
+                self._rebuild_listbox()
+                if 0 <= self.current_index < len(self.files):
+                    self.file_listbox.selection_set(self.current_index)
         if final and rect != self._last_committed_crop:
             self.undo_stack.append(self._last_committed_crop)
             if len(self.undo_stack) > 50:
@@ -898,8 +945,13 @@ class DngCropApp:
             return
         prev = self.undo_stack.pop()
         self._last_committed_crop = prev
+        if self.current_info is not None:
+            self.remembered_crops[self.current_info.path.resolve()] = prev
         self.canvas.set_crop_rect(prev, emit=False)
         self._sync_coord_vars(prev)
+        self._rebuild_listbox()
+        if 0 <= self.current_index < len(self.files):
+            self.file_listbox.selection_set(self.current_index)
         self.var_status.set("Undid last crop adjustment")
 
     def _sync_coord_vars(self, rect: CropRect | None) -> None:
@@ -972,14 +1024,74 @@ class DngCropApp:
         saved_path = save_config(self.app_config)
         self.var_status.set(f"Saved YAML config to: {saved_path}")
 
+    def _update_queue_indicator(self) -> None:
+        snap = self.save_queue.snapshot()
+        pending = int(snap["pending_count"])
+        active = snap["active_job"]
+        if pending > 0:
+            active_name = active["filename"] if active else ""
+            detail = f" ({active_name})" if active_name else ""
+            self.var_queue_status.set(f"Queue: {pending} pending{detail}")
+            self.lbl_queue_status.configure(foreground="#fbbf24")
+        else:
+            self.var_queue_status.set("Queue: Idle")
+            self.lbl_queue_status.configure(foreground="#6b7280")
+
+    def _on_queue_job_event_bg(self, job: SaveJob) -> None:
+        # Push onto UI queue so Tk widgets are only touched on the main thread
+        self._ui_queue.put(lambda j=job: self._on_queue_job_update(j))
+
+    def _on_queue_job_update(self, job: SaveJob) -> None:
+        self._update_queue_indicator()
+        if job.status == "done" and job.result is not None:
+            result = job.result
+            resolved = result.input_path.resolve()
+            self.saved_counts[resolved] = self.saved_counts.get(resolved, 0) + 1
+            self._rebuild_listbox()
+            if 0 <= self.current_index < len(self.files):
+                self.file_listbox.selection_set(self.current_index)
+                self.file_listbox.see(self.current_index)
+            self._update_next_name_preview()
+            hdr_note = (
+                f" | HDR: {', '.join(result.preserved_hdr_features[:2])}"
+                if result.preserved_hdr_features
+                else ""
+            )
+            self.var_status.set(
+                f"Saved {result.output_path.name} ({_format_size(result.output_file_size)}, "
+                f"{result.mode_used.value}){hdr_note}"
+            )
+        elif job.status == "failed":
+            self.var_status.set(f"Save failed ({job.input_path.name}): {job.error}")
+            messagebox.showerror(
+                "Crop Failed",
+                f"Could not save cropped DNG ({job.input_path.name}):\n{job.error}",
+            )
+
+    def _on_close_window(self) -> None:
+        pending = self.save_queue.pending_count()
+        if pending > 0:
+            confirm = messagebox.askyesno(
+                "保存队列仍在进行",
+                f"当前仍有 {pending} 个 DNG 裁剪保存任务正在后台队列中处理。\n"
+                "如果现在关闭窗口，未完成的保存可能会中断或丢失。\n\n"
+                "确定要强制关闭吗？",
+                default=messagebox.NO,
+            )
+            if not confirm:
+                return
+        self.save_queue.shutdown(wait=False)
+        self.root.destroy()
+
     def save_current_crop(self, advance_next: bool = False) -> None:
-        if self._saving or self.current_info is None:
+        if self.current_info is None:
             return
         rect = self.canvas.get_crop_rect()
         if rect is None:
             self.var_status.set("Draw a crop area first (or press A to select full image)")
             return
 
+        nav_token = self._nav_generation
         mode = CropMode(self.var_mode.get())
         save_opts = self.current_save_options()
         info = self.current_info
@@ -993,62 +1105,30 @@ class DngCropApp:
                 return
             mode = CropMode.METADATA
 
-        self._saving = True
-        self.btn_save.configure(state="disabled")
-        self.btn_save_next.configure(state="disabled")
-        self.var_status.set(f"Saving lossless crop ({mode.value})...")
-
         src_path = info.path
         out_dir = self.output_dir
+        self.remembered_crops[src_path.resolve()] = rect
 
-        def worker() -> None:
-            try:
-                result = crop_dng(
-                    input_path=src_path,
-                    crop_rect=rect,
-                    output_dir=out_dir,
-                    mode=mode,
-                    save_options=save_opts,
-                )
-                self._ui_queue.put(lambda: self._on_save_done(result, None, advance_next))
-            except Exception as exc:
-                self._ui_queue.put(lambda err=str(exc): self._on_save_done(None, err, False))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_save_done(
-        self,
-        result: CropResult | None,
-        error: str | None,
-        advance_next: bool,
-    ) -> None:
-        self._saving = False
-        self.btn_save.configure(state="normal")
-        self.btn_save_next.configure(state="normal")
-
-        if error is not None or result is None:
-            self.var_status.set(f"Save failed: {error}")
-            messagebox.showerror("Crop Failed", f"Could not save cropped DNG:\n{error}")
-            return
-
-        self.saved_counts[result.input_path] = self.saved_counts.get(result.input_path, 0) + 1
-        self._rebuild_listbox()
-        if 0 <= self.current_index < len(self.files):
-            self.file_listbox.selection_set(self.current_index)
-            self.file_listbox.see(self.current_index)
-
-        self._update_next_name_preview()
-        hdr_note = (
-            f" | HDR: {', '.join(result.preserved_hdr_features[:2])}"
-            if result.preserved_hdr_features
-            else ""
+        # Enqueue immediately into background FIFO worker — zero blocking!
+        job = self.save_queue.enqueue(
+            input_path=src_path,
+            crop_rect=rect,
+            output_dir=out_dir,
+            mode=mode,
+            save_options=save_opts,
         )
+        self._update_queue_indicator()
         self.var_status.set(
-            f"Saved {result.output_path.name} ({_format_size(result.output_file_size)}, "
-            f"{result.mode_used.value}){hdr_note}"
+            f"Queued #{job.job_id}: {src_path.name} ({mode.value}) — "
+            f"{self.save_queue.pending_count()} pending"
         )
 
-        if advance_next and self.current_index + 1 < len(self.files):
+        # Advance immediately without waiting, ONLY if user hasn't manually switched image
+        if (
+            advance_next
+            and self._nav_generation == nav_token
+            and self.current_index + 1 < len(self.files)
+        ):
             self.step_file(1)
 
     def show_shortcuts_dialog(self) -> None:

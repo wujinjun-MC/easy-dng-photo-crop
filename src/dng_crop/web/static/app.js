@@ -47,7 +47,12 @@
     aspectSwapped: false,
     undoStack: [],
     lastCommittedCrop: null,
-    saving: false,
+    rememberedCrops: new Map(), // key: `${workDir}|${filename}` -> CropRect | null
+    navToken: 0,
+    queuePending: 0,
+    inFlightEnqueues: 0,
+    seenFinishedJobIds: new Set(),
+    queuePollTimer: null,
     // Interaction
     dragMode: null,
     dragStartCanvas: { x: 0, y: 0 },
@@ -105,6 +110,7 @@
     btnSave: document.getElementById("btn-save"),
     btnSaveNext: document.getElementById("btn-save-next"),
     statusText: document.getElementById("status-text"),
+    queueBadge: document.getElementById("queue-badge"),
     codecStatus: document.getElementById("codec-status"),
     // Modals
     dirModal: document.getElementById("dir-modal"),
@@ -192,13 +198,31 @@
     return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
   }
 
+  function cropMemoryKey(filename) {
+    return `${app.workDir}|${filename}`;
+  }
+
+  function rememberCurrentCrop(rect) {
+    if (!app.currentFilename) return;
+    const key = cropMemoryKey(app.currentFilename);
+    const hadBefore = app.rememberedCrops.get(key) != null;
+    app.rememberedCrops.set(key, rect ? { ...rect } : null);
+    const hasNow = rect != null;
+    if (hadBefore !== hasNow) {
+      renderFileList();
+    }
+  }
+
   function setCropRect(rect, commit = true) {
     app.cropRect = clampRect(rect);
     syncCoordInputs();
-    if (commit && !rectsEqual(app.cropRect, app.lastCommittedCrop)) {
-      app.undoStack.push(app.lastCommittedCrop ? { ...app.lastCommittedCrop } : null);
-      if (app.undoStack.length > 50) app.undoStack.shift();
-      app.lastCommittedCrop = app.cropRect ? { ...app.cropRect } : null;
+    if (commit) {
+      rememberCurrentCrop(app.cropRect);
+      if (!rectsEqual(app.cropRect, app.lastCommittedCrop)) {
+        app.undoStack.push(app.lastCommittedCrop ? { ...app.lastCommittedCrop } : null);
+        if (app.undoStack.length > 50) app.undoStack.shift();
+        app.lastCommittedCrop = app.cropRect ? { ...app.cropRect } : null;
+      }
     }
     redraw();
   }
@@ -222,6 +246,7 @@
     const prev = app.undoStack.pop();
     app.lastCommittedCrop = prev ? { ...prev } : null;
     app.cropRect = prev ? { ...prev } : null;
+    rememberCurrentCrop(app.cropRect);
     syncCoordInputs();
     redraw();
     setStatus("Undid last crop adjustment");
@@ -294,6 +319,14 @@
     app.panY = (h - app.fullHeight) / 2;
     app.autoFit = false;
     els.zoomReadout.textContent = "100%";
+    redraw();
+  }
+
+  function panBy(dx, dy) {
+    if (!app.previewImg) return;
+    app.panX += dx;
+    app.panY += dy;
+    app.autoFit = false;
     redraw();
   }
 
@@ -603,8 +636,36 @@
     "wheel",
     (e) => {
       e.preventDefault();
+      // Windows browsers swap Shift+Wheel into deltaX; pick dominant axis
+      const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (e.ctrlKey && e.altKey) {
+        if (rawDelta !== 0) stepFile(rawDelta < 0 ? -1 : 1);
+        return;
+      }
+      if (e.shiftKey && !e.ctrlKey && !e.altKey) {
+        panBy(rawDelta < 0 ? 70 : -70, 0);
+        return;
+      }
+      if (e.altKey && !e.ctrlKey) {
+        panBy(0, rawDelta < 0 ? 70 : -70);
+        return;
+      }
       const pt = getCanvasPos(e);
-      zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15, pt.x, pt.y);
+      zoomBy(rawDelta < 0 ? 1.15 : 1 / 1.15, pt.x, pt.y);
+    },
+    { passive: false }
+  );
+
+  // Also allow Ctrl+Alt+Wheel anywhere in the window to switch photos
+  window.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.target === els.canvas) return;
+      if (e.ctrlKey && e.altKey) {
+        e.preventDefault();
+        const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        if (rawDelta !== 0) stepFile(rawDelta < 0 ? -1 : 1);
+      }
     },
     { passive: false }
   );
@@ -647,6 +708,9 @@
       els.codecStatus.textContent =
         `Adobe DNG Conv=${c.adobe_dng_converter ? "OK" : "Builtin"} · ` +
         `imagecodecs=${c.imagecodecs ? "OK" : "NO"} · rawpy=${c.rawpy ? "OK" : "NO"}`;
+    }
+    if (data.queue) {
+      updateQueueUi(data.queue, false);
     }
 
     renderFileList();
@@ -692,11 +756,27 @@
       nameSpan.title = f.name;
       li.appendChild(nameSpan);
 
+      const badgesWrap = document.createElement("span");
+      badgesWrap.className = "file-item-badges";
+
+      const hasCrop = app.rememberedCrops.get(cropMemoryKey(f.name)) != null;
+      if (hasCrop) {
+        const cropMark = document.createElement("span");
+        cropMark.className = "file-item-crop-mark";
+        cropMark.textContent = "✂";
+        cropMark.title = "Has remembered crop region";
+        badgesWrap.appendChild(cropMark);
+      }
+
       if (f.saved_count > 0) {
         const badge = document.createElement("span");
         badge.className = "file-item-badge";
         badge.textContent = `✓ ${f.saved_count}`;
-        li.appendChild(badge);
+        badgesWrap.appendChild(badge);
+      }
+
+      if (badgesWrap.childNodes.length > 0) {
+        li.appendChild(badgesWrap);
       }
 
       li.addEventListener("click", () => selectFileByIndex(idx));
@@ -742,6 +822,15 @@
 
   async function selectFileByIndex(idx) {
     if (idx < 0 || idx >= app.filteredFiles.length) return;
+    // Save outgoing image's crop selection before navigating away
+    if (app.currentFilename && app.fullWidth > 0) {
+      app.rememberedCrops.set(
+        cropMemoryKey(app.currentFilename),
+        app.cropRect ? { ...app.cropRect } : null
+      );
+    }
+
+    app.navToken += 1;
     app.currentIndex = idx;
     const filename = app.filteredFiles[idx].name;
     app.currentFilename = filename;
@@ -762,14 +851,23 @@
       app.fullHeight = infoPayload.info.display_height;
       renderInfoCard(infoPayload.info, infoPayload.next_output_name);
 
+      // Restore remembered crop region for this photo if one exists
+      const savedCrop = app.rememberedCrops.get(cropMemoryKey(filename)) || null;
+      if (savedCrop) {
+        app.cropRect = clampRect(savedCrop);
+        app.lastCommittedCrop = app.cropRect ? { ...app.cropRect } : null;
+        syncCoordInputs();
+      }
+
       const img = new Image();
       img.onload = () => {
         if (app.currentFilename !== filename) return;
         app.previewImg = img;
         setOverlayMsg("");
         fitToWindow();
+        const note = app.cropRect ? " (restored previous crop)" : " — Drag on image to crop";
         setStatus(
-          `Loaded ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)}) — Drag on image to crop`
+          `Loaded ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)})${note}`
         );
       };
       img.onerror = () => {
@@ -814,66 +912,155 @@
     }
   }
 
+  function updateQueueUi(queueSnap, emitToasts = true) {
+    if (!queueSnap) return;
+    app.queuePending = queueSnap.pending_count || 0;
+    if (app.queuePending > 0) {
+      const activeName = queueSnap.active_job ? ` (${queueSnap.active_job.filename})` : "";
+      els.queueBadge.textContent = `Queue: ${app.queuePending} pending${activeName}`;
+      els.queueBadge.className = "queue-badge busy";
+      ensureQueuePolling();
+    } else {
+      els.queueBadge.textContent = "Queue: Idle";
+      els.queueBadge.className = "queue-badge idle";
+      stopQueuePolling();
+    }
+
+    const recent = queueSnap.recent_jobs || [];
+    let currentFileFinished = false;
+    for (const job of recent) {
+      if (app.seenFinishedJobIds.has(job.job_id)) continue;
+      app.seenFinishedJobIds.add(job.job_id);
+      if (!emitToasts) continue;
+
+      if (job.status === "done" && job.result) {
+        const res = job.result;
+        const hdrNote =
+          res.preserved_hdr_features && res.preserved_hdr_features.length > 0
+            ? ` · HDR: ${res.preserved_hdr_features.slice(0, 2).join(", ")}`
+            : "";
+        const msg = `Saved ${res.output_filename} (${formatSize(res.output_file_size)}, ${res.mode_used})${hdrNote}`;
+        setStatus(msg);
+        showToast(msg, "success");
+        if (job.filename === app.currentFilename) {
+          currentFileFinished = true;
+        }
+      } else if (job.status === "failed") {
+        const msg = `Save failed (${job.filename}): ${job.error}`;
+        setStatus(msg);
+        showToast(msg, "error", 5000);
+      }
+    }
+
+    if (currentFileFinished && app.currentFilename) {
+      apiJson(`/api/files/${encodeURIComponent(app.currentFilename)}/info`)
+        .then((infoPayload) => {
+          if (app.currentFilename === infoPayload.info.filename) {
+            renderInfoCard(infoPayload.info, infoPayload.next_output_name);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function ensureQueuePolling() {
+    if (app.queuePollTimer !== null) return;
+    app.queuePollTimer = setInterval(async () => {
+      try {
+        const data = await apiJson("/api/queue");
+        if (data.saved_counts) {
+          app.files.forEach((f) => {
+            if (Object.prototype.hasOwnProperty.call(data.saved_counts, f.name)) {
+              f.saved_count = data.saved_counts[f.name];
+            }
+          });
+          renderFileList();
+        }
+        updateQueueUi(data.queue, true);
+      } catch (_err) {
+        // Retry on next tick
+      }
+    }, 450);
+  }
+
+  function stopQueuePolling() {
+    if (app.queuePollTimer !== null) {
+      clearInterval(app.queuePollTimer);
+      app.queuePollTimer = null;
+    }
+  }
+
   async function saveCurrentCrop(advanceNext = false, overrideMode = null) {
-    if (app.saving || !app.currentFilename) return;
+    if (!app.currentFilename) return;
     if (!app.cropRect) {
       showToast("Drag on the image to draw a crop region first (or press A for full image).", "info");
       return;
     }
 
     const useMode = overrideMode || app.mode;
-    app.saving = true;
-    els.btnSave.disabled = true;
-    els.btnSaveNext.disabled = true;
-    setStatus(`Saving lossless crop (${useMode})…`);
+    const startNavToken = app.navToken;
+    const srcFilename = app.currentFilename;
+    const rectSnapshot = { ...app.cropRect };
+    const saveOptsSnapshot = { ...app.dngSave, ...readDngSaveOptionsFromUi() };
+
+    if (
+      useMode === "physical" &&
+      app.currentInfo &&
+      app.currentInfo.physical_crop_supported === false
+    ) {
+      const ok = window.confirm(
+        `${app.currentInfo.physical_crop_reason || "Physical mode unavailable."}\n\n` +
+          "Save this file using DNG Metadata Lossless Crop instead?"
+      );
+      if (!ok) return;
+      return saveCurrentCrop(advanceNext, "metadata");
+    }
+
+    rememberCurrentCrop(rectSnapshot);
+
+    // Enqueue asynchronously — zero waiting!
+    app.inFlightEnqueues += 1;
+    const enqueuePromise = apiJson("/api/crop/enqueue", {
+      method: "POST",
+      body: JSON.stringify({
+        filename: srcFilename,
+        rect: rectSnapshot,
+        mode: useMode,
+        dng_save: saveOptsSnapshot,
+      }),
+    });
+
+    // Save & Next advances immediately without waiting, ONLY if user hasn't navigated away
+    if (
+      advanceNext &&
+      app.navToken === startNavToken &&
+      app.currentFilename === srcFilename &&
+      app.currentIndex + 1 < app.filteredFiles.length
+    ) {
+      stepFile(1);
+    }
 
     try {
-      const payload = await apiJson("/api/crop", {
-        method: "POST",
-        body: JSON.stringify({
-          filename: app.currentFilename,
-          rect: app.cropRect,
-          mode: useMode,
-        }),
-      });
-
-      const res = payload.result;
-      const fileEntry = app.files.find((f) => f.name === app.currentFilename);
-      if (fileEntry) fileEntry.saved_count = payload.saved_count;
-      renderFileList();
-      renderInfoCard(app.currentInfo, payload.next_output_name);
-
-      const hdrNote =
-        res.preserved_hdr_features && res.preserved_hdr_features.length > 0
-          ? ` · HDR: ${res.preserved_hdr_features.slice(0, 2).join(", ")}`
-          : "";
-      const msg = `Saved ${res.output_filename} (${formatSize(res.output_file_size)}, ${res.mode_used})${hdrNote}`;
-      setStatus(msg);
-      showToast(msg, "success");
-
-      if (advanceNext && app.currentIndex + 1 < app.filteredFiles.length) {
-        stepFile(1);
-      }
+      const payload = await enqueuePromise;
+      setStatus(
+        `Queued #${payload.job.job_id}: ${srcFilename} (${useMode}) — ${payload.queue.pending_count} pending`
+      );
+      updateQueueUi(payload.queue, true);
     } catch (err) {
-      if (err.data?.suggest_metadata && useMode === "physical") {
-        const ok = window.confirm(
-          `${err.message}\n\nSave this file using DNG Metadata Lossless Crop instead?`
-        );
-        if (ok) {
-          app.saving = false;
-          els.btnSave.disabled = false;
-          els.btnSaveNext.disabled = false;
-          return saveCurrentCrop(advanceNext, "metadata");
-        }
-      }
-      setStatus(`Save failed: ${err.message}`);
-      showToast(`Save failed: ${err.message}`, "error", 5000);
+      setStatus(`Enqueue failed: ${err.message}`);
+      showToast(`Enqueue failed: ${err.message}`, "error", 5000);
     } finally {
-      app.saving = false;
-      els.btnSave.disabled = false;
-      els.btnSaveNext.disabled = false;
+      app.inFlightEnqueues = Math.max(0, app.inFlightEnqueues - 1);
     }
   }
+
+  // Warn user before closing/reloading tab if background save queue is active
+  window.addEventListener("beforeunload", (e) => {
+    if (app.queuePending > 0 || app.inFlightEnqueues > 0) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
 
   // Directory browser modal
   async function openDirModal(target) {

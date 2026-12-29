@@ -33,6 +33,7 @@ class CropCanvas(tk.Canvas):
         master: tk.Misc,
         on_crop_change: Callable[[CropRect | None, bool], None] | None = None,
         on_zoom_change: Callable[[float], None] | None = None,
+        on_navigate_file: Callable[[int], None] | None = None,
     ) -> None:
         super().__init__(
             master,
@@ -43,6 +44,7 @@ class CropCanvas(tk.Canvas):
         )
         self._on_crop_change = on_crop_change
         self._on_zoom_change = on_zoom_change
+        self._on_navigate_file = on_navigate_file
 
         self._preview_img: Image.Image | None = None
         self._preview_dim_img: Image.Image | None = None
@@ -75,6 +77,9 @@ class CropCanvas(tk.Canvas):
         self.bind("<ButtonRelease-1>", self._on_left_release)
         self.bind("<Motion>", self._on_motion)
         self.bind("<MouseWheel>", self._on_mousewheel)
+        self.bind("<Shift-MouseWheel>", self._on_mousewheel)
+        self.bind("<Alt-MouseWheel>", self._on_mousewheel)
+        self.bind("<Control-Alt-MouseWheel>", self._on_mousewheel)
         self.bind("<ButtonPress-2>", self._on_pan_press)
         self.bind("<B2-Motion>", self._on_pan_drag)
         self.bind("<ButtonRelease-2>", self._on_pan_release)
@@ -100,6 +105,7 @@ class CropCanvas(tk.Canvas):
         full_width: int = 0,
         full_height: int = 0,
         clear_crop: bool = True,
+        initial_crop: CropRect | None = None,
     ) -> None:
         self._preview_img = preview_image
         if preview_image is not None:
@@ -111,7 +117,9 @@ class CropCanvas(tk.Canvas):
             self._full_width = 0
             self._full_height = 0
 
-        if clear_crop:
+        if initial_crop is not None and self._full_width > 0 and self._full_height > 0:
+            self._crop_rect = initial_crop.normalized(self._full_width, self._full_height)
+        elif clear_crop:
             self._crop_rect = None
         self._auto_fit = True
         self.fit_to_window()
@@ -196,6 +204,14 @@ class CropCanvas(tk.Canvas):
         self._pan_y = (ch - self._full_height) / 2.0
         self._auto_fit = False
         self._emit_zoom()
+        self.redraw()
+
+    def pan_by(self, dx: float, dy: float) -> None:
+        if self._preview_img is None:
+            return
+        self._pan_x += dx
+        self._pan_y += dy
+        self._auto_fit = False
         self.redraw()
 
     def zoom_by(
@@ -483,11 +499,36 @@ class CropCanvas(tk.Canvas):
         self._drag_mode = None
         self.configure(cursor="crosshair")
 
-    def _on_mousewheel(self, event: tk.Event) -> None:
+    def _on_mousewheel(self, event: tk.Event) -> str | None:
+        state = int(getattr(event, "state", 0))
+        shift_held = bool(state & 0x0001)
+        ctrl_held = bool(state & 0x0004)
+        alt_held = bool(state & (0x20000 | 0x0008))
+
+        # Ctrl+Alt+Wheel: switch previous / next image
+        if ctrl_held and alt_held:
+            if self._on_navigate_file is not None and event.delta != 0:
+                self._on_navigate_file(-1 if event.delta > 0 else 1)
+            return "break"
+
         if self._preview_img is None:
-            return
+            return None
+
+        # Shift+Wheel: pan horizontally (left / right)
+        if shift_held and not ctrl_held and not alt_held:
+            step = 64.0 if event.delta > 0 else -64.0
+            self.pan_by(step, 0.0)
+            return "break"
+
+        # Alt+Wheel: pan vertically (up / down)
+        if alt_held and not ctrl_held:
+            step = 64.0 if event.delta > 0 else -64.0
+            self.pan_by(0.0, step)
+            return "break"
+
         factor = 1.15 if event.delta > 0 else (1.0 / 1.15)
         self.zoom_by(factor, anchor_x=float(event.x), anchor_y=float(event.y))
+        return "break"
 
     def redraw(self) -> None:
         self.delete("all")

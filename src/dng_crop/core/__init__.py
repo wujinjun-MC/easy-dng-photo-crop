@@ -26,9 +26,11 @@ from .naming import (
     scan_dng_files,
 )
 from .preview import PreviewCache, render_dng_preview
+from .save_queue import AsyncSaveQueue, SaveJob
 
 __all__ = [
     "AppConfig",
+    "AsyncSaveQueue",
     "CropMode",
     "CropRect",
     "CropResult",
@@ -40,6 +42,7 @@ __all__ = [
     "HdrOutputMode",
     "JpegPreviewSize",
     "PreviewCache",
+    "SaveJob",
     "crop_dng",
     "detect_adobe_dng_converter",
     "find_default_config_path",
