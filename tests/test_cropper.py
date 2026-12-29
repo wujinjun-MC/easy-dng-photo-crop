@@ -233,6 +233,68 @@ class TestCropper(unittest.TestCase):
             doc_meta = parse_dng(res_meta.output_path)
             self.assertIsNotNone(doc_meta.ifd0.get_tag(TAG_NEW_RAW_IMAGE_DIGEST))
 
+    def test_photoshop_xmp_crs_crop_display_size_preview_and_recrop(self) -> None:
+        """Regression test: Photoshop/ACR XMP crs:HasCrop='True' must apply to info, preview, and re-crop."""
+        from dng_crop.core.models import DngSaveOptions, JpegPreviewSize
+        from dng_crop.core.tiff_dng import TAG_XMP, TYPE_BYTE, parse_dng, serialize_full_dng
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            out_dir = work / "crop"
+            src_path, orig_raw = create_bayer_cfa_dng(
+                work / "ps_cropped.dng",
+                width=200,
+                height=160,
+                orientation=6,  # 90 deg CW portrait
+                active_margin=0,
+                compression=1,
+            )
+            # Base DefaultCropSize = 196 x 156 (origin 2, 2).
+            # Apply XMP crs:Crop* = left 0.25..0.75 (98 px), top 0.5..1.0 (78 px)
+            # After Orientation=6 rotation, display MUST be 78 x 98!
+            xmp = (
+                b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+                b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+                b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                b'<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" '
+                b'crs:HasCrop="True" crs:CropLeft="0.25" crs:CropRight="0.75" '
+                b'crs:CropTop="0.5" crs:CropBottom="1.0" crs:CropAngle="0"/>'
+                b'</rdf:RDF></x:xmpmeta><?xpacket end="w"?>'
+            )
+            doc = parse_dng(src_path, load_payloads=True)
+            doc.ifd0.set_tag(TAG_XMP, TYPE_BYTE, xmp, doc.endian)
+            src_path.write_bytes(serialize_full_dng(doc))
+
+            info = inspect_dng(src_path)
+            self.assertEqual((info.display_width, info.display_height), (78, 98))
+            self.assertEqual(info.default_crop_size, (98.0, 78.0))
+            self.assertEqual(info.default_crop_origin, (51.0, 80.0))
+
+            # Preview MUST match cropped aspect ratio (stale full embedded JPEG rejected)
+            prev_img, _ = render_dng_preview(src_path, max_dim=1024)
+            self.assertEqual(prev_img.size, (78, 98))
+
+            # Re-cropping the full displayed Photoshop crop physically extracts the exact region
+            opts = DngSaveOptions(
+                lossless_compression=False,
+                embed_fast_load_data=False,
+                jpeg_preview=JpegPreviewSize.NONE,
+                backend="builtin",
+            )
+            res = crop_dng(
+                src_path,
+                CropRect(0, 0, 78, 98),
+                out_dir,
+                CropMode.PHYSICAL,
+                save_options=opts,
+            )
+            out_info = inspect_dng(res.output_path)
+            self.assertEqual((out_info.display_width, out_info.display_height), (78, 98))
+            sx0, sy0, sx1, sy1 = res.raw_slice_rect
+            self.assertTrue(
+                np.array_equal(_read_raw_page_array(res.output_path), orig_raw[sy0:sy1, sx0:sx1])
+            )
+
     def test_jpegxl_linear_hdr_physical_crop_lossless(self) -> None:
         try:
             import imagecodecs

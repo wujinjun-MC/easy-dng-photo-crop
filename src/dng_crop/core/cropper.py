@@ -26,6 +26,7 @@ from .hdr_meta import (
     apply_xmp_hdr_settings,
     crop_jpeg_preserving_gainmap,
     detect_hdr_info,
+    parse_xmp_crop,
     remap_opcode_list,
     remap_profile_gain_table_map,
     strip_xmp_crop_tags,
@@ -255,6 +256,42 @@ def inspect_dng(path: Path) -> DngInfo:
             max(1.0, aa_w - default_origin[0]),
             max(1.0, aa_h - default_origin[1]),
         )
+
+    # Compose non-destructive XMP crs:Crop* (Photoshop / ACR / Lightroom)
+    # or DNG DefaultUserCrop (tag 51125) on top of DefaultCropOrigin/Size.
+    xmp_tag = doc.ifd0.get_tag(TAG_XMP) or raw_ifd.get_tag(TAG_XMP)
+    user_crop_norm = parse_xmp_crop(xmp_tag.raw_bytes if xmp_tag is not None else None)
+    if user_crop_norm is None:
+        duc_vals = numeric_list(raw_ifd.get_tag(TAG_DEFAULT_USER_CROP), doc.endian)
+        if not duc_vals:
+            duc_vals = numeric_list(doc.ifd0.get_tag(TAG_DEFAULT_USER_CROP), doc.endian)
+        if len(duc_vals) >= 4:
+            ut, ul, ub, ur = (
+                max(0.0, min(1.0, duc_vals[0])),
+                max(0.0, min(1.0, duc_vals[1])),
+                max(0.0, min(1.0, duc_vals[2])),
+                max(0.0, min(1.0, duc_vals[3])),
+            )
+            if (
+                ur > ul + 1e-6
+                and ub > ut + 1e-6
+                and not (ut <= 1e-6 and ul <= 1e-6 and ub >= 1.0 - 1e-6 and ur >= 1.0 - 1e-6)
+            ):
+                user_crop_norm = (ut, ul, ub, ur)
+
+    if user_crop_norm is not None:
+        u_top, u_left, u_bottom, u_right = user_crop_norm
+        base_w, base_h = default_size
+        sub_x0 = int(round(u_left * base_w))
+        sub_y0 = int(round(u_top * base_h))
+        sub_w = max(1, int(round((u_right - u_left) * base_w)))
+        sub_h = max(1, int(round((u_bottom - u_top) * base_h)))
+        sub_x0 = max(0, min(sub_x0, max(0, int(round(base_w)) - 1)))
+        sub_y0 = max(0, min(sub_y0, max(0, int(round(base_h)) - 1)))
+        sub_w = max(1, min(sub_w, max(1, int(round(base_w)) - sub_x0)))
+        sub_h = max(1, min(sub_h, max(1, int(round(base_h)) - sub_y0)))
+        default_origin = (default_origin[0] + sub_x0, default_origin[1] + sub_y0)
+        default_size = (float(sub_w), float(sub_h))
 
     orient_list = int_list(doc.ifd0.get_tag(TAG_ORIENTATION), doc.endian)
     if not orient_list:

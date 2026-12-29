@@ -108,6 +108,16 @@ def _try_extract_embedded_jpeg_preview(
     elif info.orientation in (2, 3, 4):
         best_img = apply_orientation(best_img, info.orientation)
 
+    # Guard against stale embedded previews whose aspect ratio disagrees with
+    # the effective crop OR whose pixel dimensions exceed the effective crop
+    # (e.g. same-aspect XMP crs:Crop without updated embedded JPEG).
+    disp_ratio = info.display_width / max(1, info.display_height)
+    prev_ratio = best_img.width / max(1, best_img.height)
+    if abs(prev_ratio - disp_ratio) / max(prev_ratio, disp_ratio, 1e-6) > 0.03:
+        return None
+    if best_img.width > info.display_width + 4 or best_img.height > info.display_height + 4:
+        return None
+
     return best_img
 
 
@@ -167,19 +177,46 @@ def _cfa_pattern_to_cv2_code(cfa_bytes: bytes | None) -> int:
 
 
 def _render_via_rawpy(path: Path, info: DngInfo, max_dim: int) -> Image.Image | None:
-    """Tier 2: Decode camera RAW using rawpy when available (skip float HDR)."""
+    """Tier 2: Decode camera RAW using rawpy and apply effective crop + orientation."""
     if rawpy is None or info.hdr_info.is_float_hdr:
         return None
     try:
-        use_half = max(info.raw_width, info.raw_height) > max_dim * 1.5
+        use_half = max(info.display_width, info.display_height) > max_dim * 1.5
         with rawpy.imread(str(path)) as raw:
+            # Capture full-resolution sensor dimensions BEFORE postprocess()
+            # (LibRaw mutates raw.sizes.width/height in-place when half_size=True).
+            raw_left = int(getattr(raw.sizes, "left_margin", 0))
+            raw_top = int(getattr(raw.sizes, "top_margin", 0))
+            raw_visible_w = max(1, int(getattr(raw.sizes, "width", info.raw_width)))
+            raw_visible_h = max(1, int(getattr(raw.sizes, "height", info.raw_height)))
             rgb = raw.postprocess(
                 use_camera_wb=True,
                 half_size=use_half,
                 output_bps=8,
                 no_auto_bright=False,
+                user_flip=0,
             )
-        return Image.fromarray(rgb, mode="RGB")
+
+        out_h, out_w = rgb.shape[:2]
+        aa_top, aa_left, _, _ = info.active_area
+        eff_x0 = aa_left + info.default_crop_origin[0]
+        eff_y0 = aa_top + info.default_crop_origin[1]
+        eff_w = max(1.0, info.default_crop_size[0])
+        eff_h = max(1.0, info.default_crop_size[1])
+
+        # Map effective sensor crop rectangle into rawpy's unoriented postprocess output
+        scale_x = out_w / float(raw_visible_w)
+        scale_y = out_h / float(raw_visible_h)
+        px0 = max(0, min(out_w - 1, int(round((eff_x0 - raw_left) * scale_x))))
+        py0 = max(0, min(out_h - 1, int(round((eff_y0 - raw_top) * scale_y))))
+        px1 = max(px0 + 1, min(out_w, int(round((eff_x0 + eff_w - raw_left) * scale_x))))
+        py1 = max(py0 + 1, min(out_h, int(round((eff_y0 + eff_h - raw_top) * scale_y))))
+
+        if px0 > 0 or py0 > 0 or px1 < out_w or py1 < out_h:
+            rgb = np.ascontiguousarray(rgb[py0:py1, px0:px1])
+
+        img = Image.fromarray(rgb, mode="RGB")
+        return apply_orientation(img, info.orientation)
     except Exception:
         return None
 

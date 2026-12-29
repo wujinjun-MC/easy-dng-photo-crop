@@ -40,6 +40,59 @@ _CRS_CROP_ELEM_RE = re.compile(
 )
 
 
+def _extract_xmp_crs_value(text: str, name: str) -> str | None:
+    attr_match = re.search(rf'crs:{name}="([^"]*)"', text, flags=re.IGNORECASE)
+    if attr_match:
+        return attr_match.group(1).strip()
+    elem_match = re.search(
+        rf"<crs:{name}>([^<]*)</crs:{name}>",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if elem_match:
+        return elem_match.group(1).strip()
+    return None
+
+
+def parse_xmp_crop(xmp_bytes: bytes | None) -> tuple[float, float, float, float] | None:
+    """Parse active Adobe Camera Raw / Photoshop XMP crs:Crop* rectangle.
+
+    Returns normalized (top, left, bottom, right) in [0.0, 1.0] unoriented
+    DefaultCropSize coordinates if crs:HasCrop is True, else None.
+    """
+    if not xmp_bytes:
+        return None
+    text = xmp_bytes.decode("utf-8", errors="ignore")
+    has_crop = _extract_xmp_crs_value(text, "HasCrop")
+    if has_crop is None or has_crop.lower() != "true":
+        return None
+
+    top_s = _extract_xmp_crs_value(text, "CropTop")
+    left_s = _extract_xmp_crs_value(text, "CropLeft")
+    bottom_s = _extract_xmp_crs_value(text, "CropBottom")
+    right_s = _extract_xmp_crs_value(text, "CropRight")
+    if None in (top_s, left_s, bottom_s, right_s):
+        return None
+
+    try:
+        top = float(top_s)  # type: ignore[arg-type]
+        left = float(left_s)  # type: ignore[arg-type]
+        bottom = float(bottom_s)  # type: ignore[arg-type]
+        right = float(right_s)  # type: ignore[arg-type]
+    except ValueError:
+        return None
+
+    top = max(0.0, min(1.0, top))
+    left = max(0.0, min(1.0, left))
+    bottom = max(0.0, min(1.0, bottom))
+    right = max(0.0, min(1.0, right))
+    if right <= left + 1e-6 or bottom <= top + 1e-6:
+        return None
+    if top <= 1e-6 and left <= 1e-6 and bottom >= 1.0 - 1e-6 and right >= 1.0 - 1e-6:
+        return None
+    return (top, left, bottom, right)
+
+
 def parse_opcode_list(blob: bytes) -> list[tuple[int, int, int, bytes]]:
     """Parse a DNG Big-Endian OpcodeList binary blob into (id, version, flags, params)."""
     if len(blob) < 4:
