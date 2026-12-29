@@ -29,6 +29,9 @@
           <input id="input-output-dir" type="text" spellcheck="false" />
           <button id="btn-apply-output" class="btn btn-sm" title="Apply output path">Apply</button>
           <button id="btn-browse-output" class="btn btn-sm" title="Browse save directory (Ctrl+Shift+O)">Browse…</button>
+          <label class="chk-label" title="Follow Working Dir automatically (+ /crop)">
+            <input id="opt-sync-output" type="checkbox" checked /> 同步 (/crop)
+          </label>
         </div>
       </div>
 
@@ -92,6 +95,12 @@
             <option value="preserve">仅保留 (Preserve)</option>
             <option value="off">关闭 (Off)</option>
           </select>
+        </div>
+        <div class="control-group exposure-group" title="Global exposure compensation (-5 to +5 EV), saved to XMP metadata">
+          <span class="ctrl-label">曝光</span>
+          <input id="opt-exposure" type="range" min="-5" max="5" step="0.05" value="0" class="exposure-slider" />
+          <span id="exposure-readout" class="exposure-readout">+0.00 EV</span>
+          <button id="btn-reset-exposure" class="btn btn-sm" title="Reset exposure to 0 EV">0</button>
         </div>
         <div class="control-group spacer-left">
           <button id="btn-save-yaml" class="btn btn-sm" title="Persist current settings to config.yaml">Save YAML Config</button>

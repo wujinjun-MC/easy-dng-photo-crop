@@ -25,7 +25,7 @@ class WebState:
 
     work_dir: Path
     output_dir: Path
-    custom_output_dir: bool
+    sync_output_dir: bool
     mode: CropMode
     dng_save: DngSaveOptions
     app_config: AppConfig
@@ -83,7 +83,7 @@ def _serialize_state(state: WebState, is_remote: bool = False) -> dict[str, Any]
     with state.lock:
         work_dir = state.work_dir
         output_dir = state.output_dir
-        custom_out = state.custom_output_dir
+        sync_out = state.sync_output_dir
         mode = state.mode
         dng_save = state.dng_save
         preview_max_dim = state.app_config.preview_max_dim
@@ -112,7 +112,8 @@ def _serialize_state(state: WebState, is_remote: bool = False) -> dict[str, Any]
     return {
         "work_dir": str(work_dir),
         "output_dir": str(output_dir),
-        "custom_output_dir": custom_out,
+        "sync_output_dir": sync_out,
+        "custom_output_dir": not sync_out,
         "mode": mode.value,
         "dng_save": dng_save.to_dict(),
         "preview_max_dim": preview_max_dim,
@@ -137,12 +138,13 @@ def create_app(
         if work_dir is not None
         else cfg.resolve_work_dir()
     )
-    custom_out = output_dir is not None or Path(cfg.output_dir).is_absolute()
-    resolved_out = (
-        output_dir.resolve()
-        if output_dir is not None
-        else cfg.resolve_output_dir(resolved_work)
-    )
+    default_synced_out = (resolved_work / DEFAULT_CROP_SUBDIR).resolve()
+    if output_dir is not None:
+        resolved_out = output_dir.resolve()
+        sync_out = resolved_out == default_synced_out
+    else:
+        sync_out = bool(cfg.sync_output_dir)
+        resolved_out = cfg.resolve_output_dir(resolved_work)
     resolved_mode = default_mode if default_mode is not None else cfg.crop_mode
 
     state_holder: list[WebState] = []
@@ -158,7 +160,7 @@ def create_app(
     state = WebState(
         work_dir=resolved_work,
         output_dir=resolved_out,
-        custom_output_dir=custom_out,
+        sync_output_dir=sync_out,
         mode=resolved_mode,
         dng_save=cfg.dng_save,
         app_config=cfg,
@@ -189,11 +191,15 @@ def create_app(
 
         new_work_str = payload.get("work_dir")
         new_out_str = payload.get("output_dir")
+        new_sync_out = payload.get("sync_output_dir")
         new_mode_str = payload.get("mode")
         new_dng_save = payload.get("dng_save")
         persist_yaml = bool(payload.get("persist", False))
 
         with state.lock:
+            if new_sync_out is not None:
+                state.sync_output_dir = bool(new_sync_out)
+
             if new_work_str is not None:
                 candidate = Path(str(new_work_str).strip()).expanduser().resolve()
                 if not candidate.is_dir():
@@ -202,17 +208,20 @@ def create_app(
                         400,
                     )
                 state.work_dir = candidate
-                if not state.custom_output_dir and new_out_str is None:
-                    state.output_dir = state.work_dir / DEFAULT_CROP_SUBDIR
+                if state.sync_output_dir and new_out_str is None:
+                    state.output_dir = (state.work_dir / DEFAULT_CROP_SUBDIR).resolve()
 
             if new_out_str is not None:
                 cleaned = str(new_out_str).strip()
                 if cleaned:
                     out_candidate = Path(cleaned).expanduser().resolve()
                     state.output_dir = out_candidate
-                    state.custom_output_dir = (
-                        out_candidate != (state.work_dir / DEFAULT_CROP_SUBDIR).resolve()
-                    )
+                    # Manual Save Dir edit unlinks sync unless explicitly re-enabled
+                    if new_sync_out is None:
+                        state.sync_output_dir = False
+
+            if state.sync_output_dir:
+                state.output_dir = (state.work_dir / DEFAULT_CROP_SUBDIR).resolve()
 
             if new_mode_str is not None:
                 try:
@@ -228,9 +237,10 @@ def create_app(
             saved_yaml_path: str | None = None
             if persist_yaml:
                 state.app_config.work_dir = str(state.work_dir)
+                state.app_config.sync_output_dir = bool(state.sync_output_dir)
                 state.app_config.output_dir = (
                     DEFAULT_CROP_SUBDIR
-                    if not state.custom_output_dir
+                    if state.sync_output_dir
                     else str(state.output_dir)
                 )
                 state.app_config.crop_mode = state.mode

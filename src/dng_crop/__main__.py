@@ -151,6 +151,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="HDR output mode: full | preserve | off.",
     )
     crop_parser.add_argument(
+        "--exposure",
+        type=float,
+        default=None,
+        help="Exposure compensation in EV (-5.0 to +5.0), saved to XMP metadata.",
+    )
+    crop_parser.add_argument(
         "--backend",
         choices=["auto", "adobe_dng_converter", "builtin"],
         default=None,
@@ -256,6 +262,11 @@ def main(argv: list[str] | None = None) -> int:
             hdr_enabled=hdr_enabled,
             hdr_mode=hdr_mode,
             hdr_max_value=base_opts.hdr_max_value,
+            exposure=(
+                max(-5.0, min(5.0, round(args.exposure, 2)))
+                if args.exposure is not None
+                else base_opts.exposure
+            ),
             backend=args.backend or base_opts.backend,
             adobe_dng_converter_path=base_opts.adobe_dng_converter_path,
         )

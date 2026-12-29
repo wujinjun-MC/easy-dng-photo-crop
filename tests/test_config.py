@@ -33,13 +33,16 @@ class TestConfigAndSaveOptions(unittest.TestCase):
             # Missing file falls back to expected defaults
             cfg_default = load_config(cfg_file)
             self.assertEqual(cfg_default.crop_mode, CropMode.PHYSICAL)
+            self.assertTrue(cfg_default.sync_output_dir)
             self.assertTrue(cfg_default.dng_save.lossless_compression)
             self.assertTrue(cfg_default.dng_save.embed_fast_load_data)
             self.assertEqual(cfg_default.dng_save.jpeg_preview, JpegPreviewSize.FULL)
             self.assertTrue(cfg_default.dng_save.hdr_enabled)
             self.assertEqual(cfg_default.dng_save.hdr_mode, HdrOutputMode.FULL)
+            self.assertEqual(cfg_default.dng_save.exposure, 0.0)
 
             # Mutate and persist to YAML
+            cfg_default.sync_output_dir = False
             cfg_default.output_dir = "my_crops"
             cfg_default.crop_mode = CropMode.METADATA
             cfg_default.dng_save = DngSaveOptions(
@@ -49,12 +52,14 @@ class TestConfigAndSaveOptions(unittest.TestCase):
                 hdr_enabled=True,
                 hdr_mode=HdrOutputMode.PRESERVE,
                 hdr_max_value="+6.00",
+                exposure=1.75,
                 backend="builtin",
             )
             save_config(cfg_default, cfg_file)
             self.assertTrue(cfg_file.is_file())
 
             reloaded = load_config(cfg_file)
+            self.assertFalse(reloaded.sync_output_dir)
             self.assertEqual(reloaded.output_dir, "my_crops")
             self.assertEqual(reloaded.crop_mode, CropMode.METADATA)
             self.assertFalse(reloaded.dng_save.lossless_compression)
@@ -62,6 +67,7 @@ class TestConfigAndSaveOptions(unittest.TestCase):
             self.assertEqual(reloaded.dng_save.jpeg_preview, JpegPreviewSize.MEDIUM)
             self.assertEqual(reloaded.dng_save.hdr_mode, HdrOutputMode.PRESERVE)
             self.assertEqual(reloaded.dng_save.hdr_max_value, "+6.00")
+            self.assertEqual(reloaded.dng_save.exposure, 1.75)
             self.assertEqual(reloaded.dng_save.backend, "builtin")
 
     def test_builtin_save_options_lossless_preview_fastload_hdr(self) -> None:
@@ -76,13 +82,14 @@ class TestConfigAndSaveOptions(unittest.TestCase):
             )
             rect = CropRect(x=10, y=10, width=100, height=80)
 
-            # 1. Full options via builtin backend
+            # 1. Full options + exposure compensation via builtin backend
             opts_full = DngSaveOptions(
                 lossless_compression=True,
                 embed_fast_load_data=True,
                 jpeg_preview=JpegPreviewSize.FULL,
                 hdr_enabled=True,
                 hdr_mode=HdrOutputMode.FULL,
+                exposure=1.5,
                 backend="builtin",
             )
             res_full = crop_dng(
@@ -100,6 +107,7 @@ class TestConfigAndSaveOptions(unittest.TestCase):
             xmp_str = xmp_tag.raw_bytes.decode("utf-8", errors="ignore")
             self.assertIn('crs:HDREditMode="1"', xmp_str)
             self.assertIn('crs:HDRMaxValue="+8.00"', xmp_str)
+            self.assertIn('crs:Exposure2012="+1.50"', xmp_str)
             # Check LinearRaw Fast Load SubIFD + JPEG previews exist
             sub_photos = [
                 int_list(sub.get_tag(TAG_PHOTOMETRIC), doc_full.endian)[0]

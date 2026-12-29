@@ -146,6 +146,25 @@ input:focus, .select:focus {
   cursor: pointer;
 }
 
+.exposure-group {
+  gap: 6px;
+}
+
+.exposure-slider {
+  width: 130px;
+  accent-color: var(--accent-bright);
+  cursor: pointer;
+}
+
+.exposure-readout {
+  min-width: 60px;
+  text-align: right;
+  font-size: 12px;
+  font-family: Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-bright);
+}
+
 .spacer-left {
   margin-left: auto;
 }

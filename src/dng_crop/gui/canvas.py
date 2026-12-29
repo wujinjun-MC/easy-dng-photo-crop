@@ -46,8 +46,10 @@ class CropCanvas(tk.Canvas):
         self._on_zoom_change = on_zoom_change
         self._on_navigate_file = on_navigate_file
 
+        self._base_preview_img: Image.Image | None = None
         self._preview_img: Image.Image | None = None
         self._preview_dim_img: Image.Image | None = None
+        self._exposure_ev: float = 0.0
         self._full_width: int = 0
         self._full_height: int = 0
 
@@ -55,6 +57,11 @@ class CropCanvas(tk.Canvas):
         self._pan_x: float = 0.0
         self._pan_y: float = 0.0
         self._auto_fit: bool = True
+
+        # Auto-zoom to newly created crop & restore on undo/clear if user hasn't panned/zoomed
+        self._pre_create_view: tuple[float, float, float, bool] | None = None
+        self._pre_create_crop_snapshot: CropRect | None = None
+        self._view_dirty_since_auto_zoom: bool = False
 
         self._crop_rect: CropRect | None = None
         self._aspect_ratio: float | None = None  # width / height, None = free
@@ -99,6 +106,45 @@ class CropCanvas(tk.Canvas):
         if self._preview_img is None:
             self.redraw()
 
+    @staticmethod
+    def _build_exposure_lut(ev: float) -> list[int]:
+        gain = 2.0 ** max(-5.0, min(5.0, ev))
+        lut: list[int] = []
+        for i in range(256):
+            s = i / 255.0
+            linear = s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+            adj = max(0.0, min(1.0, linear * gain))
+            out = (
+                12.92 * adj
+                if adj <= 0.0031308
+                else 1.055 * (adj ** (1.0 / 2.4)) - 0.055
+            )
+            lut.append(max(0, min(255, int(round(out * 255.0)))))
+        return lut
+
+    def _rebuild_exposed_preview(self) -> None:
+        if self._base_preview_img is None:
+            self._preview_img = None
+            self._preview_dim_img = None
+            return
+        if abs(self._exposure_ev) < 1e-4:
+            self._preview_img = self._base_preview_img
+        else:
+            lut = self._build_exposure_lut(self._exposure_ev)
+            if self._base_preview_img.mode == "RGB":
+                self._preview_img = self._base_preview_img.point(lut * 3)
+            else:
+                self._preview_img = self._base_preview_img.convert("RGB").point(lut * 3)
+        self._preview_dim_img = ImageEnhance.Brightness(self._preview_img).enhance(0.36)
+
+    def set_exposure(self, ev: float) -> None:
+        clamped = max(-5.0, min(5.0, round(float(ev), 2)))
+        if abs(clamped - self._exposure_ev) < 1e-4:
+            return
+        self._exposure_ev = clamped
+        self._rebuild_exposed_preview()
+        self.redraw()
+
     def set_image(
         self,
         preview_image: Image.Image | None,
@@ -107,12 +153,16 @@ class CropCanvas(tk.Canvas):
         clear_crop: bool = True,
         initial_crop: CropRect | None = None,
     ) -> None:
-        self._preview_img = preview_image
+        self._base_preview_img = preview_image
+        self._pre_create_view = None
+        self._pre_create_crop_snapshot = None
+        self._view_dirty_since_auto_zoom = False
         if preview_image is not None:
-            self._preview_dim_img = ImageEnhance.Brightness(preview_image).enhance(0.36)
             self._full_width = max(1, full_width or preview_image.width)
             self._full_height = max(1, full_height or preview_image.height)
+            self._rebuild_exposed_preview()
         else:
+            self._preview_img = None
             self._preview_dim_img = None
             self._full_width = 0
             self._full_height = 0
@@ -122,7 +172,7 @@ class CropCanvas(tk.Canvas):
         elif clear_crop:
             self._crop_rect = None
         self._auto_fit = True
-        self.fit_to_window()
+        self.fit_to_window(user_action=False)
 
     def set_aspect_ratio(self, ratio: float | None) -> None:
         self._aspect_ratio = ratio
@@ -157,9 +207,56 @@ class CropCanvas(tk.Canvas):
             final=True,
         )
 
+    def _mark_manual_view_change(self) -> None:
+        self._view_dirty_since_auto_zoom = True
+        self._pre_create_view = None
+
+    def zoom_to_crop(self, rect: CropRect, margin_ratio: float = 0.12) -> None:
+        """Zoom and center the viewport onto the given crop rectangle with comfortable margin."""
+        if self._preview_img is None or self._full_width <= 0:
+            return
+        cw = max(1, self.winfo_width())
+        ch = max(1, self.winfo_height())
+        if cw <= 10 or ch <= 10:
+            return
+        margin_x = max(40.0, cw * margin_ratio)
+        margin_y = max(40.0, ch * margin_ratio)
+        avail_w = max(20.0, cw - 2.0 * margin_x)
+        avail_h = max(20.0, ch - 2.0 * margin_y)
+        target_zoom = max(
+            0.02,
+            min(16.0, min(avail_w / max(1, rect.width), avail_h / max(1, rect.height))),
+        )
+        self._zoom = target_zoom
+        self._pan_x = (cw - rect.width * target_zoom) / 2.0 - rect.x * target_zoom
+        self._pan_y = (ch - rect.height * target_zoom) / 2.0 - rect.y * target_zoom
+        self._auto_fit = False
+        self._emit_zoom()
+        self.redraw()
+
+    def restore_pre_create_view_if_clean(self) -> bool:
+        """Restore viewport saved prior to crop creation if user hasn't panned or zoomed."""
+        if self._pre_create_view is None or self._view_dirty_since_auto_zoom:
+            return False
+        zoom, pan_x, pan_y, was_auto_fit = self._pre_create_view
+        self._pre_create_view = None
+        self._pre_create_crop_snapshot = None
+        self._view_dirty_since_auto_zoom = False
+        if was_auto_fit:
+            self.fit_to_window(user_action=False)
+        else:
+            self._zoom = zoom
+            self._pan_x = pan_x
+            self._pan_y = pan_y
+            self._auto_fit = False
+            self._emit_zoom()
+            self.redraw()
+        return True
+
     def clear_crop(self) -> None:
         if self._crop_rect is not None:
             self.set_crop_rect(None, emit=True, final=True)
+            self.restore_pre_create_view_if_clean()
 
     def nudge_crop(self, dx: int, dy: int, resize: bool = False) -> None:
         if self._crop_rect is None or self._full_width <= 0:
@@ -175,7 +272,9 @@ class CropCanvas(tk.Canvas):
             new_rect = CropRect(new_x, new_y, r.width, r.height)
         self.set_crop_rect(new_rect, emit=True, final=True)
 
-    def fit_to_window(self) -> None:
+    def fit_to_window(self, user_action: bool = True) -> None:
+        if user_action:
+            self._mark_manual_view_change()
         if self._preview_img is None or self._full_width <= 0:
             self.redraw()
             return
@@ -197,6 +296,7 @@ class CropCanvas(tk.Canvas):
     def zoom_to_100(self) -> None:
         if self._preview_img is None:
             return
+        self._mark_manual_view_change()
         cw = max(1, self.winfo_width())
         ch = max(1, self.winfo_height())
         self._zoom = 1.0
@@ -209,6 +309,7 @@ class CropCanvas(tk.Canvas):
     def pan_by(self, dx: float, dy: float) -> None:
         if self._preview_img is None:
             return
+        self._mark_manual_view_change()
         self._pan_x += dx
         self._pan_y += dy
         self._auto_fit = False
@@ -232,6 +333,7 @@ class CropCanvas(tk.Canvas):
         if abs(new_zoom - old_zoom) < 1e-6:
             return
 
+        self._mark_manual_view_change()
         img_x = (cx - self._pan_x) / old_zoom
         img_y = (cy - self._pan_y) / old_zoom
         self._zoom = new_zoom
@@ -328,7 +430,7 @@ class CropCanvas(tk.Canvas):
 
     def _on_configure(self, _event: tk.Event) -> None:
         if self._auto_fit and self._preview_img is not None:
-            self.fit_to_window()
+            self.fit_to_window(user_action=False)
         else:
             self.redraw()
 
@@ -355,6 +457,7 @@ class CropCanvas(tk.Canvas):
             return
 
         if self._drag_mode == "pan":
+            self._mark_manual_view_change()
             dx = event.x - self._drag_start_canvas[0]
             dy = event.y - self._drag_start_canvas[1]
             self._pan_x = self._drag_orig_pan[0] + dx
@@ -473,10 +576,25 @@ class CropCanvas(tk.Canvas):
         self.redraw()
 
     def _on_left_release(self, _event: tk.Event) -> None:
-        was_editing = self._drag_mode not in (None, "pan")
+        mode = self._drag_mode
+        was_editing = mode not in (None, "pan")
         self._drag_mode = None
         if was_editing:
             self._emit_crop(final=True)
+            if (
+                mode == "create"
+                and self._crop_rect is not None
+                and self._crop_rect != self._drag_orig_rect
+            ):
+                self._pre_create_view = (
+                    self._zoom,
+                    self._pan_x,
+                    self._pan_y,
+                    self._auto_fit,
+                )
+                self._pre_create_crop_snapshot = self._drag_orig_rect
+                self._view_dirty_since_auto_zoom = False
+                self.zoom_to_crop(self._crop_rect)
         self.configure(cursor=_HANDLE_CURSORS["pan"] if self._space_held else "crosshair")
 
     def _on_pan_press(self, event: tk.Event) -> None:
@@ -490,6 +608,7 @@ class CropCanvas(tk.Canvas):
     def _on_pan_drag(self, event: tk.Event) -> None:
         if self._drag_mode != "pan":
             return
+        self._mark_manual_view_change()
         self._pan_x = self._drag_orig_pan[0] + (event.x - self._drag_start_canvas[0])
         self._pan_y = self._drag_orig_pan[1] + (event.y - self._drag_start_canvas[1])
         self._auto_fit = False

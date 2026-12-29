@@ -44,6 +44,7 @@ class AppConfig:
 
     work_dir: str | None = None
     output_dir: str = DEFAULT_CROP_SUBDIR
+    sync_output_dir: bool = True
     crop_mode: CropMode = CropMode.PHYSICAL
     aspect_ratio: str = "free"
     dng_save: DngSaveOptions = field(default_factory=DngSaveOptions)
@@ -60,6 +61,8 @@ class AppConfig:
         return (fallback_cwd or Path.cwd()).resolve()
 
     def resolve_output_dir(self, resolved_work_dir: Path) -> Path:
+        if self.sync_output_dir:
+            return (resolved_work_dir / DEFAULT_CROP_SUBDIR).resolve()
         raw_out = (self.output_dir or DEFAULT_CROP_SUBDIR).strip()
         candidate = Path(raw_out).expanduser()
         if candidate.is_absolute():
@@ -70,7 +73,8 @@ class AppConfig:
         return {
             "paths": {
                 "work_dir": self.work_dir,
-                "output_dir": self.output_dir,
+                "output_dir": DEFAULT_CROP_SUBDIR if self.sync_output_dir else self.output_dir,
+                "sync_output_dir": bool(self.sync_output_dir),
             },
             "crop": {
                 "mode": self.crop_mode.value,
@@ -100,6 +104,10 @@ class AppConfig:
         work_dir = str(raw_work).strip() if raw_work else None
         raw_out = paths_cfg.get("output_dir")
         output_dir = str(raw_out).strip() if raw_out else DEFAULT_CROP_SUBDIR
+        if "sync_output_dir" in paths_cfg:
+            sync_output_dir = bool(paths_cfg["sync_output_dir"])
+        else:
+            sync_output_dir = not Path(output_dir).expanduser().is_absolute()
 
         mode_str = str(crop_cfg.get("mode", CropMode.PHYSICAL.value)).strip().lower()
         try:
@@ -124,6 +132,7 @@ class AppConfig:
         return cls(
             work_dir=work_dir,
             output_dir=output_dir,
+            sync_output_dir=sync_output_dir,
             crop_mode=crop_mode,
             aspect_ratio=aspect_ratio,
             dng_save=dng_save,

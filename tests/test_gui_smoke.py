@@ -98,6 +98,65 @@ class TestGuiSmoke(unittest.TestCase):
                 _wait_until(root, lambda: app.saved_counts.get(app.files[0].resolve(), 0) == 1)
                 self.assertEqual(app.current_index, 0)
 
+                # Test Save Dir Sync: follows work_dir, unlinks on manual edit, re-links on check
+                other_work = work / "sub_album"
+                other_work.mkdir()
+                self.assertTrue(app.sync_output_dir)
+                app.set_work_dir(other_work)
+                self.assertEqual(app.output_dir, (other_work / "crop").resolve())
+
+                custom_save = work / "my_custom_out"
+                app.var_output_dir.set(str(custom_save))
+                app._apply_output_dir_entry()
+                self.assertFalse(app.sync_output_dir)
+                self.assertFalse(app.var_sync_output.get())
+                app.set_work_dir(work)
+                self.assertEqual(app.output_dir, custom_save.resolve())
+
+                app.var_sync_output.set(True)
+                app._on_sync_output_toggled()
+                self.assertTrue(app.sync_output_dir)
+                self.assertEqual(app.output_dir, (work / "crop").resolve())
+
+                # Reload photo 0 and test Exposure slider LUT + Auto-zoom on create + Undo restore
+                _wait_until(root, lambda: app.current_info is not None)
+                app._on_exposure_changed("1.5")
+                self.assertEqual(app.canvas._exposure_ev, 1.5)
+                app._reset_exposure()
+                self.assertEqual(app.canvas._exposure_ev, 0.0)
+
+                # Simulate canvas viewport & creating a small crop box -> auto-zooms to crop
+                root.geometry("800x600")
+                root.update()
+                app.canvas.clear_crop()
+                app.canvas.fit_to_window(user_action=False)
+                pre_zoom = app.canvas._zoom
+                pre_pan = (app.canvas._pan_x, app.canvas._pan_y)
+
+                # Simulate drag-create of a small 30x20 box inside 128x96 image
+                app.canvas._drag_mode = "create"
+                app.canvas._drag_orig_rect = None
+                app.canvas._crop_rect = CropRect(20, 20, 30, 20)
+                app.canvas._on_left_release(types.SimpleNamespace())
+                self.assertGreater(app.canvas._zoom, pre_zoom)
+
+                # Clear crop without panning/zooming -> MUST restore original viewport!
+                app.canvas.clear_crop()
+                self.assertAlmostEqual(app.canvas._zoom, pre_zoom, places=4)
+                self.assertAlmostEqual(app.canvas._pan_x, pre_pan[0], places=2)
+
+                # Create again, then pan manually -> clear crop MUST NOT revert manual pan!
+                app.canvas._drag_mode = "create"
+                app.canvas._drag_orig_rect = None
+                app.canvas._crop_rect = CropRect(20, 20, 30, 20)
+                app.canvas._on_left_release(types.SimpleNamespace())
+                app.canvas.pan_by(25.0, 15.0)
+                zoom_after_pan = app.canvas._zoom
+                pan_after_manual = app.canvas._pan_x
+                app.canvas.clear_crop()
+                self.assertAlmostEqual(app.canvas._zoom, zoom_after_pan, places=4)
+                self.assertAlmostEqual(app.canvas._pan_x, pan_after_manual, places=2)
+
                 saved = list(out_dir.glob("*.dng"))
                 self.assertEqual(len(saved), 1)
                 self.assertEqual(saved[0].name, "01_gui_hdr-01.dng")

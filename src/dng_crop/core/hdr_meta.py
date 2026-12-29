@@ -502,25 +502,38 @@ def strip_xmp_crop_tags(xmp_bytes: bytes) -> bytes:
 
 _CRS_HDR_ATTR_RE = re.compile(
     r'\s+crs:(?:HDREditMode|HDRMaxValue|SDRBrightness|SDRContrast|SDRClarity|'
-    r'SDRHighlights|SDRShadows|SDRWhites|SDRBlend|HasSettings|AlreadyApplied)="[^"]*"',
+    r'SDRHighlights|SDRShadows|SDRWhites|SDRBlend|HasSettings|AlreadyApplied|'
+    r'Exposure2012)="[^"]*"',
     re.IGNORECASE,
 )
+
+
+def _format_exposure_ev(exposure: float) -> str:
+    clamped = max(-5.0, min(5.0, round(float(exposure), 2)))
+    if abs(clamped) < 1e-4:
+        return "0.00"
+    return f"{clamped:+.2f}"
 
 
 def apply_xmp_hdr_settings(
     xmp_bytes: bytes | None,
     hdr_mode: str,
     hdr_max_value: str = "+8.00",
+    exposure: float = 0.0,
 ) -> bytes | None:
-    """Update or create XMP packet with Adobe Camera Raw HDR settings (e.g. HDR full).
+    """Update or create XMP packet with Adobe Camera Raw HDR & Exposure2012 settings.
 
     Always strips stale crs:Crop* attributes while preserving existing hdrgm:*,
     apple:*, and other XMP namespaces untouched.
     """
-    if hdr_mode == "preserve":
+    exp_clamped = max(-5.0, min(5.0, round(float(exposure), 2)))
+    has_exposure = abs(exp_clamped) >= 1e-4
+    exp_str = _format_exposure_ev(exp_clamped)
+
+    if hdr_mode == "preserve" and not has_exposure:
         return strip_xmp_crop_tags(xmp_bytes) if xmp_bytes is not None else None
 
-    if hdr_mode == "off":
+    if hdr_mode == "off" and not has_exposure:
         if xmp_bytes is None:
             return None
         cleaned = strip_xmp_crop_tags(xmp_bytes).decode("utf-8", errors="ignore")
@@ -532,23 +545,37 @@ def apply_xmp_hdr_settings(
         )
         return cleaned.encode("utf-8")
 
-    # hdr_mode == "full": inject standard Adobe Camera Raw HDR Full attributes
-    hdr_attrs = (
-        f' crs:Version="16.5"'
-        f' crs:ProcessVersion="15.4"'
-        f' crs:HDREditMode="1"'
-        f' crs:HDRMaxValue="{hdr_max_value}"'
-        f' crs:SDRBrightness="0"'
-        f' crs:SDRContrast="0"'
-        f' crs:SDRClarity="0"'
-        f' crs:SDRHighlights="0"'
-        f' crs:SDRShadows="0"'
-        f' crs:SDRWhites="0"'
-        f' crs:SDRBlend="0"'
-        f' crs:HasSettings="True"'
-        f' crs:HasCrop="False"'
-        f' crs:AlreadyApplied="False"'
+    # Build CRS attribute fragment for HDR and/or Exposure2012
+    parts = [
+        ' crs:Version="16.5"',
+        ' crs:ProcessVersion="15.4"',
+        f' crs:Exposure2012="{exp_str}"',
+    ]
+    if hdr_mode == "full":
+        parts.extend(
+            [
+                ' crs:HDREditMode="1"',
+                f' crs:HDRMaxValue="{hdr_max_value}"',
+                ' crs:SDRBrightness="0"',
+                ' crs:SDRContrast="0"',
+                ' crs:SDRClarity="0"',
+                ' crs:SDRHighlights="0"',
+                ' crs:SDRShadows="0"',
+                ' crs:SDRWhites="0"',
+                ' crs:SDRBlend="0"',
+            ]
+        )
+    elif hdr_mode == "off":
+        parts.append(' crs:HDREditMode="0"')
+
+    parts.extend(
+        [
+            ' crs:HasSettings="True"',
+            ' crs:HasCrop="False"',
+            ' crs:AlreadyApplied="False"',
+        ]
     )
+    crs_attrs = "".join(parts)
 
     if xmp_bytes is None:
         packet = (
@@ -557,7 +584,7 @@ def apply_xmp_hdr_settings(
             ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
             '  <rdf:Description rdf:about=""'
             ' xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"'
-            f'{hdr_attrs}/>\n'
+            f'{crs_attrs}/>\n'
             ' </rdf:RDF>\n'
             '</x:xmpmeta>\n'
             '<?xpacket end="w"?>'
@@ -566,7 +593,6 @@ def apply_xmp_hdr_settings(
 
     text = strip_xmp_crop_tags(xmp_bytes).decode("utf-8", errors="ignore")
     text = _CRS_HDR_ATTR_RE.sub("", text)
-    # Remove duplicate crs:Version/ProcessVersion if we are rewriting them cleanly
     text = re.sub(r'\s+crs:(?:Version|ProcessVersion)="[^"]*"', "", text)
 
     match = re.search(r"<rdf:Description\b([^>]*?)(/?)>", text, flags=re.DOTALL)
@@ -578,12 +604,16 @@ def apply_xmp_hdr_settings(
             if "xmlns:crs=" in text
             else ' xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"'
         )
-        replacement = f"<rdf:Description{attrs_existing}{ns_decl}{hdr_attrs}{closing}>"
+        replacement = f"<rdf:Description{attrs_existing}{ns_decl}{crs_attrs}{closing}>"
         updated = text[: match.start()] + replacement + text[match.end() :]
         return updated.encode("utf-8")
 
-    # Fallback: build clean packet if existing XMP lacked rdf:Description
-    return apply_xmp_hdr_settings(None, hdr_mode="full", hdr_max_value=hdr_max_value)
+    return apply_xmp_hdr_settings(
+        None,
+        hdr_mode=hdr_mode,
+        hdr_max_value=hdr_max_value,
+        exposure=exp_clamped,
+    )
 
 
 def _extract_raw_preview_jpeg_bytes(ifd: TiffIfd, doc: TiffDocument) -> bytes | None:

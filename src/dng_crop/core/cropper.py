@@ -639,6 +639,7 @@ def _build_unoriented_preview_rgb(
     info: DngInfo,
     new_origin: tuple[int, int],
     new_crop_size: tuple[int, int],
+    exposure: float = 0.0,
 ) -> Image.Image:
     """Render an unoriented RGB PIL image matching the cropped sensor pixels."""
     from .preview import _cfa_pattern_to_cv2_code, _tone_map_linear_rgb_to_srgb8
@@ -654,6 +655,7 @@ def _build_unoriented_preview_rgb(
     white_vals = numeric_list(raw_ifd.get_tag(TAG_WHITE_LEVEL), doc.endian)
     black_level = float(np.mean(black_vals)) if black_vals else 0.0
     is_float = np.issubdtype(sub.dtype, np.floating)
+    ev_gain = float(2.0 ** max(-5.0, min(5.0, exposure)))
 
     if sub.ndim == 2 and info.photometric_code == 32803:
         # Ensure even top-left for demosaic alignment
@@ -686,7 +688,7 @@ def _build_unoriented_preview_rgb(
             )
             gains = gains / np.min(gains)
             rgb_f = rgb_f * gains[None, None, :]
-        srgb8 = _tone_map_linear_rgb_to_srgb8(rgb_f, is_float_hdr=False)
+        srgb8 = _tone_map_linear_rgb_to_srgb8(rgb_f * ev_gain, is_float_hdr=False)
     elif sub.ndim == 2:
         gray_f = sub.astype(np.float32)
         if not is_float:
@@ -697,7 +699,7 @@ def _build_unoriented_preview_rgb(
             )
             gray_f = np.maximum(gray_f - black_level, 0.0) / max(white_level - black_level, 1.0)
         srgb8 = _tone_map_linear_rgb_to_srgb8(
-            np.stack([gray_f, gray_f, gray_f], axis=-1),
+            np.stack([gray_f, gray_f, gray_f], axis=-1) * ev_gain,
             is_float_hdr=is_float,
         )
     else:
@@ -709,7 +711,7 @@ def _build_unoriented_preview_rgb(
                 else float((1 << (info.bits_per_sample[0] if info.bits_per_sample else 16)) - 1)
             )
             rgb_f = np.maximum(rgb_f - black_level, 0.0) / max(white_level - black_level, 1.0)
-        srgb8 = _tone_map_linear_rgb_to_srgb8(rgb_f, is_float_hdr=is_float)
+        srgb8 = _tone_map_linear_rgb_to_srgb8(rgb_f * ev_gain, is_float_hdr=is_float)
 
     return Image.fromarray(srgb8, mode="RGB")
 
@@ -867,6 +869,7 @@ def _apply_builtin_preview_and_fast_load_options(
         info=info,
         new_origin=new_origin,
         new_crop_size=new_crop_size,
+        exposure=save_options.exposure,
     )
 
     # If RAW lived directly in IFD0, promote it to SubIFD[0] so SubIFDs work cleanly
@@ -1257,13 +1260,14 @@ def _execute_physical_crop(
 
     preserved_hdr.extend(_crop_aux_gainmap_ifds(doc, info, slice_rect))
 
-    # Apply XMP HDR mode (full / preserve / off) and strip stale crs:Crop*
+    # Apply XMP HDR mode & Exposure2012 and strip stale crs:Crop*
     eff_hdr_mode = save_options.effective_hdr_mode
     xmp_existing = doc.ifd0.get_tag(TAG_XMP)
     xmp_updated = apply_xmp_hdr_settings(
         xmp_bytes=xmp_existing.raw_bytes if xmp_existing is not None else None,
         hdr_mode=eff_hdr_mode.value,
         hdr_max_value=save_options.hdr_max_value,
+        exposure=save_options.exposure,
     )
     if xmp_updated is not None:
         doc.ifd0.set_tag(
@@ -1276,6 +1280,8 @@ def _execute_physical_crop(
             preserved_hdr.append(f"HDR Full (HDREditMode=1, Max={save_options.hdr_max_value})")
         elif info.hdr_info.has_xmp_hdr_gain_map:
             preserved_hdr.append("XMP HDR metadata preserved")
+        if abs(save_options.exposure) >= 1e-4:
+            preserved_hdr.append(f"Exposure {save_options.exposure:+.2f} EV")
 
     if raw_ifd is not doc.ifd0:
         raw_xmp = raw_ifd.get_tag(TAG_XMP)
@@ -1432,13 +1438,14 @@ def _execute_metadata_crop(
     )
     raw_ifd.remove_tag(TAG_DEFAULT_USER_CROP)
 
-    # Apply XMP HDR mode and strip stale crs:Crop*
+    # Apply XMP HDR mode & Exposure2012 and strip stale crs:Crop*
     eff_hdr_mode = save_options.effective_hdr_mode
     xmp_existing = doc.ifd0.get_tag(TAG_XMP)
     xmp_updated = apply_xmp_hdr_settings(
         xmp_bytes=xmp_existing.raw_bytes if xmp_existing is not None else None,
         hdr_mode=eff_hdr_mode.value,
         hdr_max_value=save_options.hdr_max_value,
+        exposure=save_options.exposure,
     )
     if xmp_updated is not None and (
         xmp_existing is None or xmp_updated != xmp_existing.raw_bytes
@@ -1460,6 +1467,8 @@ def _execute_metadata_crop(
     preserved_hdr: list[str] = ["Raw bitstream 100% untouched"]
     if eff_hdr_mode == HdrOutputMode.FULL:
         preserved_hdr.append(f"HDR Full (HDREditMode=1, Max={save_options.hdr_max_value})")
+    if abs(save_options.exposure) >= 1e-4:
+        preserved_hdr.append(f"Exposure {save_options.exposure:+.2f} EV")
     preserved_hdr.extend(info.hdr_info.summary_badges)
 
     return CropResult(

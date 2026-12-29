@@ -117,14 +117,13 @@ class DngCropApp:
             if work_dir is not None
             else self.app_config.resolve_work_dir()
         )
-        self.custom_output_dir: bool = output_dir is not None or Path(
-            self.app_config.output_dir
-        ).is_absolute()
-        self.output_dir: Path = (
-            output_dir.resolve()
-            if output_dir is not None
-            else self.app_config.resolve_output_dir(self.work_dir)
-        )
+        default_synced_out = (self.work_dir / DEFAULT_CROP_SUBDIR).resolve()
+        if output_dir is not None:
+            self.output_dir = output_dir.resolve()
+            self.sync_output_dir = self.output_dir == default_synced_out
+        else:
+            self.sync_output_dir = bool(self.app_config.sync_output_dir)
+            self.output_dir = self.app_config.resolve_output_dir(self.work_dir)
 
         self.files: list[Path] = []
         self.current_index: int = -1
@@ -144,6 +143,7 @@ class DngCropApp:
         # Tk variables
         self.var_work_dir = tk.StringVar(value=str(self.work_dir))
         self.var_output_dir = tk.StringVar(value=str(self.output_dir))
+        self.var_sync_output = tk.BooleanVar(value=self.sync_output_dir)
         self.var_mode = tk.StringVar(value=resolved_mode.value)
         initial_aspect = next(
             (name for name, _ in _ASPECT_PRESETS if name.lower() == self.app_config.aspect_ratio.lower()),
@@ -170,6 +170,8 @@ class DngCropApp:
             _HDR_MODE_LABELS[0][0],
         )
         self.var_hdr_mode = tk.StringVar(value=initial_hdr_label)
+        self.var_exposure = tk.DoubleVar(value=opts.exposure)
+        self.var_exposure_label = tk.StringVar(value=f"{opts.exposure:+.2f} EV")
 
         self.var_x = tk.StringVar(value="0")
         self.var_y = tk.StringVar(value="0")
@@ -290,10 +292,19 @@ class DngCropApp:
         ttk.Button(dir_row, text="Browse...", command=self.choose_work_dir).pack(side="left", padx=(0, 14))
 
         ttk.Label(dir_row, text="Save Dir:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
-        out_entry = ttk.Entry(dir_row, textvariable=self.var_output_dir, width=34)
+        out_entry = ttk.Entry(dir_row, textvariable=self.var_output_dir, width=32)
         out_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
         out_entry.bind("<Return>", lambda _e: self._apply_output_dir_entry())
-        ttk.Button(dir_row, text="Browse...", command=self.choose_output_dir).pack(side="left")
+        ttk.Button(dir_row, text="Browse...", command=self.choose_output_dir).pack(
+            side="left",
+            padx=(0, 6),
+        )
+        ttk.Checkbutton(
+            dir_row,
+            text="同步 (/crop)",
+            variable=self.var_sync_output,
+            command=self._on_sync_output_toggled,
+        ).pack(side="left")
 
         # Row 2: Mode, Aspect, Zoom, Shortcuts
         ctrl_row = ttk.Frame(top_bar, style="Panel.TFrame")
@@ -388,8 +399,30 @@ class DngCropApp:
             textvariable=self.var_hdr_mode,
             values=[lbl for lbl, _ in _HDR_MODE_LABELS],
             state="readonly",
-            width=15,
+            width=14,
         ).pack(side="left", padx=(0, 12))
+
+        ttk.Label(save_row, text="曝光:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        self.scale_exposure = ttk.Scale(
+            save_row,
+            from_=-5.0,
+            to=5.0,
+            orient="horizontal",
+            variable=self.var_exposure,
+            length=135,
+            command=self._on_exposure_changed,
+        )
+        self.scale_exposure.pack(side="left", padx=(0, 4))
+        ttk.Label(
+            save_row,
+            textvariable=self.var_exposure_label,
+            width=8,
+            anchor="e",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(save_row, text="0", width=2, command=self._reset_exposure).pack(
+            side="left",
+            padx=(0, 10),
+        )
 
         ttk.Button(
             save_row,
@@ -470,6 +503,7 @@ class DngCropApp:
             on_zoom_change=self._on_canvas_zoom_change,
             on_navigate_file=self.step_file,
         )
+        self.canvas.set_exposure(self.app_config.dng_save.exposure)
         self.canvas.pack(side="top", fill="both", expand=True)
 
         # Bottom action bar
@@ -715,16 +749,41 @@ class DngCropApp:
             messagebox.showwarning("Invalid Directory", f"Folder does not exist:\n{candidate}")
             self.var_work_dir.set(str(self.work_dir))
 
+    def _on_sync_output_toggled(self) -> None:
+        self.sync_output_dir = bool(self.var_sync_output.get())
+        if self.sync_output_dir:
+            self.output_dir = (self.work_dir / DEFAULT_CROP_SUBDIR).resolve()
+            self.var_output_dir.set(str(self.output_dir))
+            self._update_next_name_preview()
+            self.var_status.set(f"Output directory synced to: {self.output_dir}")
+        else:
+            self.var_status.set("Output directory sync disabled (custom path)")
+
+    def _on_exposure_changed(self, raw_val: str) -> None:
+        try:
+            ev = max(-5.0, min(5.0, round(float(raw_val) * 20.0) / 20.0))
+        except ValueError:
+            return
+        self.var_exposure_label.set(f"{ev:+.2f} EV")
+        self.canvas.set_exposure(ev)
+
+    def _reset_exposure(self) -> None:
+        self.var_exposure.set(0.0)
+        self.var_exposure_label.set("+0.00 EV")
+        self.canvas.set_exposure(0.0)
+        self.var_status.set("Exposure reset to 0.00 EV")
+
     def _apply_output_dir_entry(self) -> None:
         text = self.var_output_dir.get().strip()
         if not text:
             return
         candidate = Path(text).expanduser().resolve()
         self.output_dir = candidate
-        self.custom_output_dir = True
+        self.sync_output_dir = False
+        self.var_sync_output.set(False)
         self.var_output_dir.set(str(self.output_dir))
         self._update_next_name_preview()
-        self.var_status.set(f"Output directory set to: {self.output_dir}")
+        self.var_status.set(f"Output directory set to: {self.output_dir} (sync off)")
 
     def choose_work_dir(self) -> None:
         selected = filedialog.askdirectory(
@@ -737,8 +796,8 @@ class DngCropApp:
     def set_work_dir(self, new_dir: Path) -> None:
         self.work_dir = new_dir
         self.var_work_dir.set(str(self.work_dir))
-        if not self.custom_output_dir:
-            self.output_dir = self.work_dir / DEFAULT_CROP_SUBDIR
+        if self.sync_output_dir:
+            self.output_dir = (self.work_dir / DEFAULT_CROP_SUBDIR).resolve()
             self.var_output_dir.set(str(self.output_dir))
         self.refresh_file_list(select_first=True)
 
@@ -750,10 +809,11 @@ class DngCropApp:
         )
         if selected:
             self.output_dir = Path(selected).resolve()
-            self.custom_output_dir = True
+            self.sync_output_dir = False
+            self.var_sync_output.set(False)
             self.var_output_dir.set(str(self.output_dir))
             self._update_next_name_preview()
-            self.var_status.set(f"Output directory set to: {self.output_dir}")
+            self.var_status.set(f"Output directory set to: {self.output_dir} (sync off)")
 
     def refresh_file_list(self, select_first: bool = False) -> None:
         prev_path = (
@@ -949,6 +1009,8 @@ class DngCropApp:
         if self.current_info is not None:
             self.remembered_crops[self.current_info.path.resolve()] = prev
         self.canvas.set_crop_rect(prev, emit=False)
+        if prev is None or prev == self.canvas._pre_create_crop_snapshot:
+            self.canvas.restore_pre_create_view_if_clean()
         self._sync_coord_vars(prev)
         self._rebuild_listbox()
         if 0 <= self.current_index < len(self.files):
@@ -1000,6 +1062,7 @@ class DngCropApp:
             HdrOutputMode.FULL.value,
         )
         hdr_mode = HdrOutputMode(hdr_val)
+        ev = max(-5.0, min(5.0, round(float(self.var_exposure.get()) * 20.0) / 20.0))
         return DngSaveOptions(
             lossless_compression=bool(self.var_lossless_comp.get()),
             embed_fast_load_data=bool(self.var_fast_load.get()),
@@ -1007,6 +1070,7 @@ class DngCropApp:
             hdr_enabled=(hdr_mode != HdrOutputMode.OFF),
             hdr_mode=hdr_mode,
             hdr_max_value=self.app_config.dng_save.hdr_max_value,
+            exposure=ev,
             backend=self.app_config.dng_save.backend,
             adobe_dng_converter_path=self.app_config.dng_save.adobe_dng_converter_path,
         )
@@ -1014,9 +1078,10 @@ class DngCropApp:
     def save_yaml_config(self) -> None:
         """Persist current directories, mode, aspect, and DNG save options to config.yaml."""
         self.app_config.work_dir = str(self.work_dir)
+        self.app_config.sync_output_dir = bool(self.sync_output_dir)
         self.app_config.output_dir = (
             DEFAULT_CROP_SUBDIR
-            if not self.custom_output_dir
+            if self.sync_output_dir
             else str(self.output_dir)
         )
         self.app_config.crop_mode = CropMode(self.var_mode.get())

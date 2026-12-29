@@ -119,7 +119,7 @@ class TestWebApi(unittest.TestCase):
             self.assertEqual(fs_res["dng_count"], 2)
             self.assertTrue(any(d["name"] == "crop" for d in fs_res["subdirs"]))
 
-            # Changing output folder & DNG save options + persisting YAML via /api/config
+            # Changing output folder (unlinks sync), re-enabling sync, & exposure persistence
             custom_out = work / "exports"
             yaml_path = work / "web_cfg.yaml"
             app.config["DNG_STATE"].app_config.config_path = yaml_path
@@ -132,14 +132,25 @@ class TestWebApi(unittest.TestCase):
                         "embed_fast_load_data": False,
                         "jpeg_preview": "medium",
                         "hdr_mode": "full",
+                        "exposure": -1.25,
                     },
                     "persist": True,
                 },
             ).get_json()
             self.assertEqual(Path(cfg_res["output_dir"]), custom_out.resolve())
+            self.assertFalse(cfg_res["sync_output_dir"])
             self.assertFalse(cfg_res["dng_save"]["embed_fast_load_data"])
             self.assertEqual(cfg_res["dng_save"]["jpeg_preview"], "medium")
+            self.assertEqual(cfg_res["dng_save"]["exposure"], -1.25)
             self.assertTrue(yaml_path.is_file())
+
+            # Re-checking sync_output_dir snaps output_dir back to <work_dir>/crop
+            relink_res = client.post(
+                "/api/config",
+                json={"sync_output_dir": True},
+            ).get_json()
+            self.assertTrue(relink_res["sync_output_dir"])
+            self.assertEqual(Path(relink_res["output_dir"]), (work / "crop").resolve())
 
 
 if __name__ == "__main__":

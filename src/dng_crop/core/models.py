@@ -39,6 +39,7 @@ class DngSaveOptions:
     hdr_enabled: bool = True
     hdr_mode: HdrOutputMode = HdrOutputMode.FULL
     hdr_max_value: str = "+8.00"
+    exposure: float = 0.0
     backend: str = "auto"  # "auto" | "adobe_dng_converter" | "builtin"
     adobe_dng_converter_path: str | None = None
 
@@ -56,6 +57,7 @@ class DngSaveOptions:
             "hdr_enabled": self.hdr_enabled,
             "hdr_mode": self.hdr_mode.value,
             "hdr_max_value": self.hdr_max_value,
+            "exposure": round(float(self.exposure), 2),
             "backend": self.backend,
             "adobe_dng_converter_path": self.adobe_dng_converter_path,
         }
@@ -65,6 +67,7 @@ class DngSaveOptions:
             "lossless_compression": self.lossless_compression,
             "embed_fast_load_data": self.embed_fast_load_data,
             "jpeg_preview": self.jpeg_preview.value,
+            "exposure": round(float(self.exposure), 2),
             "hdr": {
                 "enabled": self.hdr_enabled,
                 "mode": self.hdr_mode.value,
@@ -106,6 +109,11 @@ class DngSaveOptions:
             raw.get("hdr_max_value", hdr_block.get("max_value", "+8.00"))
         ).strip() or "+8.00"
 
+        try:
+            exposure = max(-5.0, min(5.0, round(float(raw.get("exposure", 0.0)), 2)))
+        except (TypeError, ValueError):
+            exposure = 0.0
+
         backend = str(raw.get("backend", "auto")).strip().lower()
         if backend not in ("auto", "adobe_dng_converter", "builtin"):
             backend = "auto"
@@ -120,6 +128,7 @@ class DngSaveOptions:
             hdr_enabled=hdr_enabled,
             hdr_mode=hdr_mode,
             hdr_max_value=hdr_max_value,
+            exposure=exposure,
             backend=backend,
             adobe_dng_converter_path=adc_str,
         )

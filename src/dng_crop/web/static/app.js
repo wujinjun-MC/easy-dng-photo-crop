@@ -22,6 +22,7 @@
   const app = {
     workDir: "",
     outputDir: "",
+    syncOutputDir: true,
     mode: "physical",
     dngSave: {
       lossless_compression: true,
@@ -29,6 +30,7 @@
       jpeg_preview: "full",
       hdr_enabled: true,
       hdr_mode: "full",
+      exposure: 0,
     },
     files: [],
     filteredFiles: [],
@@ -36,12 +38,20 @@
     currentFilename: null,
     currentInfo: null,
     previewImg: null,
+    exposedSource: null,       // offscreen canvas with exposure LUT applied (or previewImg if EV==0)
+    exposedForImg: null,
+    exposedForEv: 0,
+    exposureRafId: null,
     fullWidth: 0,
     fullHeight: 0,
     zoom: 1,
     panX: 0,
     panY: 0,
     autoFit: true,
+    // Auto-zoom to newly created crop & restore on undo/clear if user hasn't panned/zoomed
+    preCreateView: null,
+    preCreateCropSnapshot: null,
+    viewDirtySinceAutoZoom: false,
     cropRect: null, // {x, y, width, height} in full display pixels
     aspectPreset: "free",
     aspectSwapped: false,
@@ -82,6 +92,7 @@
     btnApplyOutput: document.getElementById("btn-apply-output"),
     btnBrowseWork: document.getElementById("btn-browse-work"),
     btnBrowseOutput: document.getElementById("btn-browse-output"),
+    optSyncOutput: document.getElementById("opt-sync-output"),
     modeSwitch: document.getElementById("mode-switch"),
     selectAspect: document.getElementById("select-aspect"),
     btnSwapAspect: document.getElementById("btn-swap-aspect"),
@@ -96,6 +107,9 @@
     optFastLoad: document.getElementById("opt-fast-load"),
     optJpegPreview: document.getElementById("opt-jpeg-preview"),
     optHdrMode: document.getElementById("opt-hdr-mode"),
+    optExposure: document.getElementById("opt-exposure"),
+    exposureReadout: document.getElementById("exposure-readout"),
+    btnResetExposure: document.getElementById("btn-reset-exposure"),
     btnSaveYaml: document.getElementById("btn-save-yaml"),
     fileCountLabel: document.getElementById("file-count-label"),
     fileFilter: document.getElementById("file-filter"),
@@ -250,6 +264,118 @@
     }
   }
 
+  function formatEv(ev) {
+    const val = Math.max(-5, Math.min(5, Math.round(Number(ev || 0) * 20) / 20));
+    const sign = val >= 0 ? "+" : "";
+    return `${sign}${val.toFixed(2)} EV`;
+  }
+
+  function buildExposureLut(ev) {
+    const lut = new Uint8ClampedArray(256);
+    const gain = Math.pow(2, Math.max(-5, Math.min(5, ev)));
+    for (let i = 0; i < 256; i++) {
+      const s = i / 255;
+      const lin = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      const adj = Math.max(0, Math.min(1, lin * gain));
+      const out = adj <= 0.0031308 ? 12.92 * adj : 1.055 * Math.pow(adj, 1 / 2.4) - 0.055;
+      lut[i] = Math.max(0, Math.min(255, Math.round(out * 255)));
+    }
+    return lut;
+  }
+
+  function getDrawablePreview() {
+    if (!app.previewImg) return null;
+    const ev = Number(app.dngSave.exposure || 0);
+    if (Math.abs(ev) < 1e-4) {
+      app.exposedSource = app.previewImg;
+      app.exposedForImg = app.previewImg;
+      app.exposedForEv = 0;
+      return app.previewImg;
+    }
+    if (
+      app.exposedSource &&
+      app.exposedForImg === app.previewImg &&
+      Math.abs(app.exposedForEv - ev) < 1e-4
+    ) {
+      return app.exposedSource;
+    }
+
+    const w = app.previewImg.naturalWidth || app.previewImg.width;
+    const h = app.previewImg.naturalHeight || app.previewImg.height;
+    if (w <= 0 || h <= 0) return app.previewImg;
+
+    const off = document.createElement("canvas");
+    off.width = w;
+    off.height = h;
+    const octx = off.getContext("2d", { willReadFrequently: true });
+    octx.drawImage(app.previewImg, 0, 0, w, h);
+    const imgData = octx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+    const lut = buildExposureLut(ev);
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = lut[data[i]];
+      data[i + 1] = lut[data[i + 1]];
+      data[i + 2] = lut[data[i + 2]];
+    }
+    octx.putImageData(imgData, 0, 0);
+    app.exposedSource = off;
+    app.exposedForImg = app.previewImg;
+    app.exposedForEv = ev;
+    return off;
+  }
+
+  function markManualViewChange() {
+    app.viewDirtySinceAutoZoom = true;
+    app.preCreateView = null;
+  }
+
+  function zoomToCrop(rect, marginRatio = 0.12) {
+    if (!app.previewImg || !rect || app.fullWidth <= 0) return;
+    const { w, h } = getCanvasCssSize();
+    if (w <= 10 || h <= 10) return;
+    const marginX = Math.max(40, w * marginRatio);
+    const marginY = Math.max(40, h * marginRatio);
+    const availW = Math.max(20, w - 2 * marginX);
+    const availH = Math.max(20, h - 2 * marginY);
+    const targetZoom = Math.max(
+      0.02,
+      Math.min(16, Math.min(availW / Math.max(1, rect.width), availH / Math.max(1, rect.height)))
+    );
+    app.zoom = targetZoom;
+    app.panX = (w - rect.width * targetZoom) / 2 - rect.x * targetZoom;
+    app.panY = (h - rect.height * targetZoom) / 2 - rect.y * targetZoom;
+    app.autoFit = false;
+    els.zoomReadout.textContent = `${Math.round(app.zoom * 100)}%`;
+    redraw();
+  }
+
+  function restorePreCreateViewIfClean() {
+    if (!app.preCreateView || app.viewDirtySinceAutoZoom) return false;
+    const saved = app.preCreateView;
+    app.preCreateView = null;
+    app.preCreateCropSnapshot = null;
+    app.viewDirtySinceAutoZoom = false;
+    if (saved.autoFit) {
+      fitToWindow(false);
+    } else {
+      app.zoom = saved.zoom;
+      app.panX = saved.panX;
+      app.panY = saved.panY;
+      app.autoFit = false;
+      els.zoomReadout.textContent = `${Math.round(app.zoom * 100)}%`;
+      redraw();
+    }
+    return true;
+  }
+
+  function clearCropWithViewRestore() {
+    const hadCrop = app.cropRect !== null;
+    setCropRect(null, true);
+    if (hadCrop) {
+      restorePreCreateViewIfClean();
+    }
+  }
+
   function undoCrop() {
     if (app.undoStack.length === 0) return;
     const prev = app.undoStack.pop();
@@ -257,6 +383,9 @@
     app.cropRect = prev ? { ...prev } : null;
     rememberCurrentCrop(app.cropRect);
     syncCoordInputs();
+    if (prev === null || rectsEqual(prev, app.preCreateCropSnapshot)) {
+      restorePreCreateViewIfClean();
+    }
     redraw();
     setStatus("Undid last crop adjustment");
   }
@@ -283,7 +412,7 @@
     els.canvas.height = Math.max(1, Math.round(rect.height * dpr));
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (app.autoFit && app.previewImg) {
-      fitToWindow();
+      fitToWindow(false);
     } else {
       redraw();
     }
@@ -303,7 +432,8 @@
     return { x: (cx - app.panX) / app.zoom, y: (cy - app.panY) / app.zoom };
   }
 
-  function fitToWindow() {
+  function fitToWindow(userAction = true) {
+    if (userAction) markManualViewChange();
     if (!app.previewImg || app.fullWidth <= 0) {
       redraw();
       return;
@@ -322,6 +452,7 @@
 
   function zoomTo100() {
     if (!app.previewImg) return;
+    markManualViewChange();
     const { w, h } = getCanvasCssSize();
     app.zoom = 1;
     app.panX = (w - app.fullWidth) / 2;
@@ -333,6 +464,7 @@
 
   function panBy(dx, dy) {
     if (!app.previewImg) return;
+    markManualViewChange();
     app.panX += dx;
     app.panY += dy;
     app.autoFit = false;
@@ -347,6 +479,7 @@
     const oldZoom = app.zoom;
     const newZoom = Math.max(0.02, Math.min(16, oldZoom * factor));
     if (Math.abs(newZoom - oldZoom) < 1e-6) return;
+    markManualViewChange();
     const ix = (cx - app.panX) / oldZoom;
     const iy = (cy - app.panY) / oldZoom;
     app.zoom = newZoom;
@@ -404,7 +537,8 @@
     const { w, h } = getCanvasCssSize();
     ctx.clearRect(0, 0, w, h);
 
-    if (!app.previewImg || app.fullWidth <= 0) return;
+    const drawable = getDrawablePreview();
+    if (!drawable || app.fullWidth <= 0) return;
 
     const ix0 = app.panX;
     const iy0 = app.panY;
@@ -412,7 +546,7 @@
     const ih = app.fullHeight * app.zoom;
 
     ctx.imageSmoothingEnabled = app.zoom < 3;
-    ctx.drawImage(app.previewImg, ix0, iy0, iw, ih);
+    ctx.drawImage(drawable, ix0, iy0, iw, ih);
 
     // Subtle full image frame
     ctx.strokeStyle = "#30363d";
@@ -529,6 +663,7 @@
     }
 
     if (app.dragMode === "pan") {
+      markManualViewChange();
       app.panX = app.dragOrigPan.x + (pt.x - app.dragStartCanvas.x);
       app.panY = app.dragOrigPan.y + (pt.y - app.dragStartCanvas.y);
       app.autoFit = false;
@@ -633,10 +768,22 @@
   });
 
   els.canvas.addEventListener("pointerup", () => {
-    const wasEditing = app.dragMode && app.dragMode !== "pan";
+    const mode = app.dragMode;
+    const wasEditing = mode && mode !== "pan";
     app.dragMode = null;
     if (wasEditing) {
       setCropRect(app.cropRect, true);
+      if (mode === "create" && app.cropRect && !rectsEqual(app.cropRect, app.dragOrigRect)) {
+        app.preCreateView = {
+          zoom: app.zoom,
+          panX: app.panX,
+          panY: app.panY,
+          autoFit: app.autoFit,
+        };
+        app.preCreateCropSnapshot = app.dragOrigRect ? { ...app.dragOrigRect } : null;
+        app.viewDirtySinceAutoZoom = false;
+        zoomToCrop(app.cropRect);
+      }
     }
     els.canvas.style.cursor = app.spaceHeld ? "grab" : "crosshair";
   });
@@ -826,6 +973,9 @@
     const workDirChanged = app.workDir && app.workDir !== data.work_dir;
     app.workDir = data.work_dir;
     app.outputDir = data.output_dir;
+    if (typeof data.sync_output_dir === "boolean") {
+      app.syncOutputDir = data.sync_output_dir;
+    }
     app.mode = data.mode;
     app.previewMaxDim = data.preview_max_dim || 2048;
     app.isRemote = !isLocalhostClient() || !!data.is_remote;
@@ -842,11 +992,15 @@
       els.optFastLoad.checked = !!app.dngSave.embed_fast_load_data;
       els.optJpegPreview.value = app.dngSave.jpeg_preview || "full";
       els.optHdrMode.value = app.dngSave.hdr_enabled === false ? "off" : (app.dngSave.hdr_mode || "full");
+      const ev = Number(app.dngSave.exposure || 0);
+      els.optExposure.value = ev;
+      els.exposureReadout.textContent = formatEv(ev);
     }
     app.files = data.files || [];
 
     els.inputWorkDir.value = app.workDir;
     els.inputOutputDir.value = app.outputDir;
+    els.optSyncOutput.checked = !!app.syncOutputDir;
     updateModeButtons();
 
     if (data.capabilities) {
@@ -985,6 +1139,9 @@
     app.undoStack = [];
     app.lastCommittedCrop = null;
     app.cropRect = null;
+    app.preCreateView = null;
+    app.preCreateCropSnapshot = null;
+    app.viewDirtySinceAutoZoom = false;
     syncCoordInputs();
     renderFileList();
 
@@ -1022,7 +1179,7 @@
       if (cachedFull) {
         app.previewImg = cachedFull;
         setOverlayMsg("");
-        fitToWindow();
+        fitToWindow(false);
         setStatus(
           `Loaded ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)})${note}`
         );
@@ -1038,7 +1195,7 @@
           if (app.navToken !== myNavToken || app.currentFilename !== filename) return;
           app.previewImg = thumbImg;
           setOverlayMsg("");
-          fitToWindow();
+          fitToWindow(false);
           showedThumb = true;
           setStatus(
             `Preview thumbnail ${filename} (${app.fullWidth}×${app.fullHeight}) — Loading HD…`
@@ -1056,7 +1213,7 @@
           // Preserve user's current zoom, pan, and crop selection during HD upgrade!
           redraw();
         } else {
-          fitToWindow();
+          fitToWindow(false);
         }
         setStatus(
           `Loaded HD ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)})${note}`
@@ -1070,7 +1227,7 @@
       if (app.navToken !== myNavToken || app.currentFilename !== filename) return;
       app.previewImg = fullImg;
       setOverlayMsg("");
-      fitToWindow();
+      fitToWindow(false);
       setStatus(
         `Loaded ${filename} (${app.fullWidth}×${app.fullHeight}, ${formatSize(infoPayload.info.file_size)})${note}`
       );
@@ -1321,7 +1478,9 @@
     if (!selected) return;
     try {
       const body =
-        app.dirModalTarget === "work" ? { work_dir: selected } : { output_dir: selected };
+        app.dirModalTarget === "work"
+          ? { work_dir: selected }
+          : { output_dir: selected, sync_output_dir: false };
       const data = await apiJson("/api/config", {
         method: "POST",
         body: JSON.stringify(body),
@@ -1360,16 +1519,41 @@
     try {
       const data = await apiJson("/api/config", {
         method: "POST",
-        body: JSON.stringify({ output_dir: els.inputOutputDir.value.trim() }),
+        body: JSON.stringify({
+          output_dir: els.inputOutputDir.value.trim(),
+          sync_output_dir: false,
+        }),
       });
       applyStatePayload(data, false);
       if (app.currentFilename) {
         const infoPayload = await fetchFileInfoCached(app.currentFilename, true);
         renderInfoCard(infoPayload.info, infoPayload.next_output_name);
       }
-      showToast(`Save folder set to ${data.output_dir}`, "success");
+      showToast(`Save folder set to ${data.output_dir} (sync off)`, "success");
     } catch (err) {
       showToast(err.message, "error");
+    }
+  });
+
+  els.optSyncOutput.addEventListener("change", async () => {
+    const enabled = !!els.optSyncOutput.checked;
+    try {
+      const data = await apiJson("/api/config", {
+        method: "POST",
+        body: JSON.stringify({ sync_output_dir: enabled }),
+      });
+      applyStatePayload(data, false);
+      if (app.currentFilename) {
+        const infoPayload = await fetchFileInfoCached(app.currentFilename, true);
+        renderInfoCard(infoPayload.info, infoPayload.next_output_name);
+      }
+      showToast(
+        enabled ? `Save folder synced to ${data.output_dir}` : "Save folder sync disabled",
+        "info"
+      );
+    } catch (err) {
+      showToast(err.message, "error");
+      els.optSyncOutput.checked = !!app.syncOutputDir;
     }
   });
 
@@ -1427,12 +1611,14 @@
 
   function readDngSaveOptionsFromUi() {
     const hdrMode = els.optHdrMode.value;
+    const ev = Math.max(-5, Math.min(5, Math.round(Number(els.optExposure.value || 0) * 20) / 20));
     return {
       lossless_compression: !!els.optLosslessComp.checked,
       embed_fast_load_data: !!els.optFastLoad.checked,
       jpeg_preview: els.optJpegPreview.value,
       hdr_enabled: hdrMode !== "off",
       hdr_mode: hdrMode,
+      exposure: ev,
     };
   }
 
@@ -1459,11 +1645,33 @@
   [els.optLosslessComp, els.optFastLoad, els.optJpegPreview, els.optHdrMode].forEach((el) => {
     el.addEventListener("change", () => syncDngSaveOptions(false));
   });
+
+  els.optExposure.addEventListener("input", () => {
+    const ev = Math.max(-5, Math.min(5, Math.round(Number(els.optExposure.value || 0) * 20) / 20));
+    app.dngSave.exposure = ev;
+    els.exposureReadout.textContent = formatEv(ev);
+    if (app.exposureRafId === null) {
+      app.exposureRafId = requestAnimationFrame(() => {
+        app.exposureRafId = null;
+        redraw();
+      });
+    }
+  });
+  els.optExposure.addEventListener("change", () => syncDngSaveOptions(false));
+  els.btnResetExposure.addEventListener("click", () => {
+    els.optExposure.value = 0;
+    app.dngSave.exposure = 0;
+    els.exposureReadout.textContent = "+0.00 EV";
+    redraw();
+    syncDngSaveOptions(false);
+    setStatus("Exposure reset to 0.00 EV");
+  });
+
   els.btnSaveYaml.addEventListener("click", () => syncDngSaveOptions(true));
 
   els.btnZoomIn.addEventListener("click", () => zoomBy(1.25));
   els.btnZoomOut.addEventListener("click", () => zoomBy(1 / 1.25));
-  els.btnZoomFit.addEventListener("click", fitToWindow);
+  els.btnZoomFit.addEventListener("click", () => fitToWindow(true));
   els.btnZoom100.addEventListener("click", zoomTo100);
   els.btnRefresh.addEventListener("click", () => refreshState(false));
   els.fileFilter.addEventListener("input", renderFileList);
@@ -1475,7 +1683,7 @@
       setCropRect({ x: 0, y: 0, width: app.fullWidth, height: app.fullHeight }, true);
     }
   });
-  els.btnClear.addEventListener("click", () => setCropRect(null, true));
+  els.btnClear.addEventListener("click", clearCropWithViewRestore);
   els.btnSave.addEventListener("click", () => saveCurrentCrop(false));
   els.btnSaveNext.addEventListener("click", () => saveCurrentCrop(true));
 
@@ -1576,7 +1784,7 @@
     }
     if (e.key === "Escape" || e.key === "Delete" || e.key.toLowerCase() === "c") {
       e.preventDefault();
-      setCropRect(null, true);
+      clearCropWithViewRestore();
       return;
     }
     if (e.key.toLowerCase() === "a") {
@@ -1608,7 +1816,7 @@
     }
     if (e.key === "0" || e.key.toLowerCase() === "f") {
       e.preventDefault();
-      fitToWindow();
+      fitToWindow(true);
       return;
     }
     if (e.key === "1") {
