@@ -62,9 +62,9 @@ Use `--config path/to/config.yaml` with any subcommand to load a custom YAML con
 
 ---
 
-## Configuration (`config.yaml`)
+## Configuration (`config.yaml` / `config.example.yaml`)
 
-On startup, `dng-crop` loads configuration from `--config`, `./config.yaml`, `<repo>/config.yaml`, or `~/.dng-crop/config.yaml`. You can edit [`config.yaml`](config.yaml) directly or click **Save YAML Config** in the GUI or WebUI.
+[`config.example.yaml`](config.example.yaml) is the tracked configuration template. On startup, if `config.yaml` does not exist yet, `dng-crop` automatically copies `config.example.yaml` to `config.yaml` (which is git-ignored for your local settings). Search order: `--config`, `./config.yaml`, `<repo>/config.yaml`, `~/.dng-crop/config.yaml`. You can edit `config.yaml` directly or click **Save YAML Config** in the GUI or WebUI.
 
 ```yaml
 paths:
@@ -132,7 +132,7 @@ python -m unittest discover -s tests -v
 
 ```text
 dng-crop/
-├── config.yaml                  # Default YAML configuration
+├── config.example.yaml          # YAML configuration template (auto-copied to config.yaml)
 ├── main.py                      # Root CLI launcher
 ├── pyproject.toml               # Package metadata & dependencies
 ├── requirements.txt             # Python dependencies

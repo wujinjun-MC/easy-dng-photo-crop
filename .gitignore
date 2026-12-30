@@ -9,4 +9,5 @@ venv/
 .pytest_cache/
 crop/
 sample/
+config.yaml
 *.tmp

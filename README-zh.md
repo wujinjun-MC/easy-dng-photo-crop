@@ -62,9 +62,9 @@ python main.py crop input.dng --box 100 100 1200 800 --mode physical
 
 ---
 
-## YAML 配置文件（`config.yaml`）
+## YAML 配置文件（`config.yaml` / `config.example.yaml`）
 
-启动时按顺序自动加载：`--config` → 当前目录 `config.yaml` → 项目根目录 `config.yaml` → `~/.dng-crop/config.yaml`。你可以直接编辑 [`config.yaml`](config.yaml)，或在 GUI / WebUI 中调整后点击 **Save YAML Config** 保存。
+[`config.example.yaml`](config.example.yaml) 是仓库自带的配置模板。启动时如果尚未存在 `config.yaml`，程序会自动从 `config.example.yaml` 复制生成 `config.yaml`（已加入 `.gitignore`，方便保存个人配置而不污染 Git）。加载顺序：`--config` → 当前目录 `config.yaml` → 项目根目录 `config.yaml` → `~/.dng-crop/config.yaml`。你可以直接编辑 `config.yaml`，或在 GUI / WebUI 中调整后点击 **Save YAML Config** 保存。
 
 ```yaml
 paths:
@@ -132,7 +132,7 @@ python -m unittest discover -s tests -v
 
 ```text
 dng-crop/
-├── config.yaml                  # 默认 YAML 配置文件
+├── config.example.yaml          # YAML 配置文件模板（首次启动自动复制为 config.yaml）
 ├── main.py                      # 根目录快捷启动入口
 ├── pyproject.toml               # 项目配置与依赖声明
 ├── requirements.txt             # Python 依赖列表

@@ -13,6 +13,7 @@ from .models import CropMode, DngSaveOptions, HdrOutputMode, JpegPreviewSize
 from .naming import DEFAULT_CROP_SUBDIR
 
 DEFAULT_CONFIG_FILENAME = "config.yaml"
+EXAMPLE_CONFIG_FILENAME = "config.example.yaml"
 
 _ADOBE_DNG_CONVERTER_CANDIDATES: tuple[str, ...] = (
     r"C:\Program Files\Adobe\Adobe DNG Converter\Adobe DNG Converter.exe",
@@ -145,30 +146,88 @@ class AppConfig:
         )
 
 
+def find_example_config_path(search_dir: Path | None = None) -> Path | None:
+    """Locate the bundled config.example.yaml template file if present."""
+    candidates: list[Path] = []
+    if search_dir is not None:
+        candidates.append(Path(search_dir) / EXAMPLE_CONFIG_FILENAME)
+    candidates.append(Path.cwd() / EXAMPLE_CONFIG_FILENAME)
+    candidates.append(Path(__file__).resolve().parents[3] / EXAMPLE_CONFIG_FILENAME)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
 def find_default_config_path(explicit_path: Path | None = None) -> Path:
     """Resolve the active YAML configuration file path."""
     if explicit_path is not None:
         return Path(explicit_path).expanduser().resolve()
 
-    cwd_cfg = Path.cwd() / DEFAULT_CONFIG_FILENAME
-    if cwd_cfg.is_file():
+    cwd = Path.cwd()
+    cwd_cfg = cwd / DEFAULT_CONFIG_FILENAME
+    if cwd_cfg.is_file() or (cwd / EXAMPLE_CONFIG_FILENAME).is_file():
         return cwd_cfg.resolve()
 
-    repo_cfg = Path(__file__).resolve().parents[3] / DEFAULT_CONFIG_FILENAME
-    if repo_cfg.is_file():
+    repo_root = Path(__file__).resolve().parents[3]
+    repo_cfg = repo_root / DEFAULT_CONFIG_FILENAME
+    if repo_cfg.is_file() or (repo_root / EXAMPLE_CONFIG_FILENAME).is_file():
         return repo_cfg.resolve()
 
     home_cfg = Path.home() / ".dng-crop" / DEFAULT_CONFIG_FILENAME
     if home_cfg.is_file():
         return home_cfg.resolve()
 
-    # Default save location when none exists yet
     return cwd_cfg.resolve()
 
 
-def load_config(config_path: Path | None = None) -> AppConfig:
-    """Load AppConfig from a YAML file (falling back to defaults if absent)."""
+def ensure_config_file(
+    target_path: Path,
+    template_path: Path | None = None,
+) -> bool:
+    """Copy config.example.yaml to target_path if target_path does not exist.
+
+    Returns True if a new config file was created from the template, else False.
+    """
+    target = Path(target_path).expanduser().resolve()
+    if target.is_file():
+        return False
+
+    source = (
+        Path(template_path).expanduser().resolve()
+        if template_path is not None
+        else find_example_config_path(target.parent)
+    )
+    if source is None or not source.is_file() or source == target:
+        return False
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        return True
+    except OSError:
+        return False
+
+
+def load_config(
+    config_path: Path | None = None,
+    create_if_missing: bool | None = None,
+) -> AppConfig:
+    """Load AppConfig from a YAML file.
+
+    On default startup (config_path=None), if config.yaml does not exist yet,
+    automatically copies it from config.example.yaml before loading.
+    """
     target = find_default_config_path(config_path)
+    should_create = (
+        config_path is None
+        if create_if_missing is None
+        else bool(create_if_missing)
+    )
+    if not target.is_file() and should_create:
+        ensure_config_file(target)
+
     if not target.is_file():
         return AppConfig(config_path=target)
 

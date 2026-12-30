@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from dng_crop.core.config import AppConfig, load_config, save_config
+from dng_crop.core.config import (
+    AppConfig,
+    ensure_config_file,
+    load_config,
+    save_config,
+)
 from dng_crop.core.cropper import crop_dng
 from dng_crop.core.models import (
     CropMode,
@@ -69,6 +75,46 @@ class TestConfigAndSaveOptions(unittest.TestCase):
             self.assertEqual(reloaded.dng_save.hdr_max_value, "+6.00")
             self.assertEqual(reloaded.dng_save.exposure, 1.75)
             self.assertEqual(reloaded.dng_save.backend, "builtin")
+
+    def test_auto_copy_from_config_example_yaml_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            example_file = tmp_dir / "config.example.yaml"
+            target_file = tmp_dir / "config.yaml"
+            example_content = (
+                "# Template test\n"
+                "paths:\n"
+                "  work_dir: null\n"
+                "  output_dir: custom_crop\n"
+                "  sync_output_dir: false\n"
+                "crop:\n"
+                "  mode: metadata\n"
+                "dng_save:\n"
+                "  exposure: 1.25\n"
+            )
+            example_file.write_text(example_content, encoding="utf-8")
+
+            # Starting in tmp_dir with no config.yaml copies config.example.yaml -> config.yaml
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp_dir)
+                cfg = load_config()
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertTrue(target_file.is_file())
+            self.assertEqual(cfg.config_path, target_file.resolve())
+            self.assertEqual(target_file.read_text(encoding="utf-8"), example_content)
+            self.assertEqual(cfg.crop_mode, CropMode.METADATA)
+            self.assertEqual(cfg.output_dir, "custom_crop")
+            self.assertFalse(cfg.sync_output_dir)
+            self.assertEqual(cfg.dng_save.exposure, 1.25)
+
+            # Subsequent calls must NOT overwrite an existing config.yaml
+            target_file.write_text("crop:\n  mode: physical\n", encoding="utf-8")
+            self.assertFalse(ensure_config_file(target_file, example_file))
+            reloaded = load_config(target_file)
+            self.assertEqual(reloaded.crop_mode, CropMode.PHYSICAL)
 
     def test_builtin_save_options_lossless_preview_fastload_hdr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -27,7 +27,7 @@ Directory Structure (Agent Workspace) | 文件夹结构 (Agent工作空间):
         - "templates/index.html", "static/style.css", "static/app.js": Single-page studio WebUI with folder browser modal, async queue polling, `beforeunload` guard, wheel shortcuts, and crop memory.
 - "tests/": Automated test suite (`dng_factory.py`, `test_config.py`, `test_cropper.py`, `test_geometry.py`, `test_gui_smoke.py`, `test_hdr_meta.py`, `test_naming.py`, `test_save_queue.py`, `test_web_api.py`).
 - "main.py": Convenience root launcher (`python main.py [gui|web|crop]`).
-- "config.yaml": Default YAML configuration file.
+- "config.example.yaml": Default YAML configuration template (auto-copied to git-ignored `config.yaml` on first launch).
 - "pyproject.toml" & "requirements.txt": Package metadata and dependencies.
 - "README.md" & "README-zh.md": English and Chinese documentation.
 - "AGENTS.md" (this file): Including basic information of this project, file tree, writing/coding style and other requirements for AI Agents. If this file is in git, check if updates exist via git status.
