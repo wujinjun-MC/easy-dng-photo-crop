@@ -222,10 +222,8 @@ def _check_physical_support(compression_code: int) -> tuple[bool, str | None]:
     )
 
 
-def inspect_dng(path: Path) -> DngInfo:
-    """Inspect a DNG file's dimensions, format, orientation, and HDR features."""
-    file_path = Path(path)
-    doc = parse_dng(file_path, load_payloads=False)
+def inspect_dng_from_doc(doc: TiffDocument, file_path: Path) -> DngInfo:
+    """Inspect an already-parsed TiffDocument without re-reading disk."""
     raw_ifd = doc.find_raw_ifd()
 
     width_list = int_list(raw_ifd.get_tag(TAG_IMAGE_WIDTH), doc.endian)
@@ -333,9 +331,10 @@ def inspect_dng(path: Path) -> DngInfo:
     hdr_info = detect_hdr_info(doc, raw_ifd)
     phys_ok, phys_reason = _check_physical_support(compression_code)
 
+    file_size = doc.file_size if doc.file_size > 0 else file_path.stat().st_size
     return DngInfo(
         path=file_path,
-        file_size=file_path.stat().st_size,
+        file_size=file_size,
         raw_width=raw_w,
         raw_height=raw_h,
         active_area=active_area,
@@ -368,6 +367,13 @@ def inspect_dng(path: Path) -> DngInfo:
         physical_crop_supported=phys_ok,
         physical_crop_reason=phys_reason,
     )
+
+
+def inspect_dng(path: Path) -> DngInfo:
+    """Inspect a DNG file's dimensions, format, orientation, and HDR features."""
+    file_path = Path(path)
+    doc = parse_dng(file_path, load_payloads=False)
+    return inspect_dng_from_doc(doc, file_path)
 
 
 def _iter_tifffile_pages(pages_seq: Any) -> list[tifffile.TiffPage]:
@@ -608,7 +614,12 @@ def _crop_existing_preview_ifds(
         comp = int_list(prev_ifd.get_tag(TAG_COMPRESSION), doc.endian)
         if comp and comp[0] == 1:
             try:
-                with tifffile.TiffFile(io.BytesIO(doc.raw_file_bytes)) as tif:
+                tif_src = (
+                    io.BytesIO(doc.raw_file_bytes)
+                    if doc.raw_file_bytes
+                    else doc.source_path
+                )
+                with tifffile.TiffFile(tif_src) as tif:
                     page = _find_tifffile_page(tif, prev_ifd.offset)
                     if page is None:
                         continue
@@ -947,7 +958,12 @@ def _crop_aux_gainmap_ifds(
         min(old_aa_h, ry1 - aa_top),
     )
 
-    with tifffile.TiffFile(io.BytesIO(doc.raw_file_bytes)) as tif:
+    tif_src = (
+        io.BytesIO(doc.raw_file_bytes)
+        if doc.raw_file_bytes
+        else doc.source_path
+    )
+    with tifffile.TiffFile(tif_src) as tif:
         for aux_ifd in aux_ifds:
             jpeg_bytes = _extract_raw_preview_jpeg_bytes(aux_ifd, doc)
             if jpeg_bytes is not None:

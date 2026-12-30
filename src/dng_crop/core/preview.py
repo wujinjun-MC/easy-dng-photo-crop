@@ -4,21 +4,25 @@ import io
 import threading
 from collections import OrderedDict
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 import tifffile
 from PIL import Image
 
-from .hdr_meta import _extract_raw_preview_jpeg_bytes
+from .hdr_meta import _extract_raw_preview_jpeg_bytes, _get_preview_jpeg_span
 from .models import DngInfo
 from .tiff_dng import (
     TAG_AS_SHOT_NEUTRAL,
     TAG_BLACK_LEVEL,
     TAG_CFA_PATTERN,
+    TAG_IMAGE_LENGTH,
+    TAG_IMAGE_WIDTH,
     TAG_WHITE_LEVEL,
     TiffDocument,
     TiffIfd,
+    int_list,
     numeric_list,
     parse_dng,
 )
@@ -71,54 +75,99 @@ def _find_tifffile_page_by_offset(tif: tifffile.TiffFile, target_offset: int) ->
 def _try_extract_embedded_jpeg_preview(
     doc: TiffDocument,
     info: DngInfo,
+    max_dim: int = 2048,
 ) -> Image.Image | None:
-    """Tier 1: Extract the largest usable embedded JPEG preview."""
-    best_img: Image.Image | None = None
-    best_area = 0
+    """Tier 1: Extract the best embedded JPEG preview with minimal disk I/O.
+
+    Ranks candidate preview IFDs by TIFF metadata BEFORE reading or decoding
+    any JPEG bytes, and uses libjpeg DCT draft downscaling when possible.
+    """
+    min_useful = min(512, max(64, int(max(info.display_width, info.display_height) * 0.45)))
+    target_dim = max(min_useful, max_dim) if max_dim > 0 else 10**9
+
+    # Gather candidate metadata without reading JPEG payloads yet
+    candidates: list[tuple[int, int, int, TiffIfd]] = []
     for prev_ifd in doc.find_preview_ifds():
+        if prev_ifd.jpeg_interchange_bytes is not None:
+            byte_len = len(prev_ifd.jpeg_interchange_bytes)
+        else:
+            span = _get_preview_jpeg_span(prev_ifd, doc)
+            if span is None:
+                continue
+            byte_len = span[1]
+
+        w_list = int_list(prev_ifd.get_tag(TAG_IMAGE_WIDTH), doc.endian)
+        h_list = int_list(prev_ifd.get_tag(TAG_IMAGE_LENGTH), doc.endian)
+        tag_w = w_list[0] if w_list else 0
+        tag_h = h_list[0] if h_list else 0
+        tag_max = max(tag_w, tag_h)
+        if tag_max > 0 and tag_max < min_useful:
+            continue
+        candidates.append((tag_max, tag_w * tag_h, byte_len, prev_ifd))
+
+    if not candidates:
+        return None
+
+    # Prefer the smallest preview that still satisfies target_dim (saves huge I/O for thumbs);
+    # otherwise pick the largest available preview.
+    def _rank(item: tuple[int, int, int, TiffIfd]) -> tuple[int, int, int]:
+        tag_max, area, byte_len, _ = item
+        if tag_max > 0:
+            if tag_max >= target_dim:
+                return (0, tag_max, byte_len)
+            return (1, -area, -byte_len)
+        return (2, -byte_len, 0)
+
+    candidates.sort(key=_rank)
+
+    unoriented_w = max(1, int(round(info.default_crop_size[0])))
+    unoriented_h = max(1, int(round(info.default_crop_size[1])))
+    disp_ratio = info.display_width / max(1, info.display_height)
+
+    for _, _, _, prev_ifd in candidates:
         jpeg_bytes = _extract_raw_preview_jpeg_bytes(prev_ifd, doc)
         if jpeg_bytes is None:
             continue
         try:
             with Image.open(io.BytesIO(jpeg_bytes)) as img:
+                orig_w, orig_h = img.size
+                if max(orig_w, orig_h) < min_useful:
+                    continue
+
+                # Determine oriented dimensions BEFORE optional draft downscaling so
+                # stale-preview guards remain 100% accurate.
+                needs_orient = False
+                eff_w, eff_h = orig_w, orig_h
+                if info.orientation in (5, 6, 7, 8):
+                    prev_landscape = orig_w >= orig_h
+                    unoriented_landscape = unoriented_w >= unoriented_h
+                    if prev_landscape == unoriented_landscape and unoriented_w != unoriented_h:
+                        needs_orient = True
+                        eff_w, eff_h = orig_h, orig_w
+                elif info.orientation in (2, 3, 4):
+                    needs_orient = True
+
+                # Guard against stale embedded previews whose aspect ratio disagrees with
+                # the effective crop OR whose pixel dimensions exceed the effective crop
+                # (e.g. same-aspect XMP crs:Crop without updated embedded JPEG).
+                prev_ratio = eff_w / max(1, eff_h)
+                if abs(prev_ratio - disp_ratio) / max(prev_ratio, disp_ratio, 1e-6) > 0.03:
+                    continue
+                if eff_w > info.display_width + 4 or eff_h > info.display_height + 4:
+                    continue
+
+                # Fast libjpeg DCT downscale when decoding a much larger embedded JPEG
+                if max_dim > 0 and max(orig_w, orig_h) >= max_dim * 2:
+                    img.draft("RGB", (max_dim, max_dim))
                 img.load()
                 rgb = img.convert("RGB")
-                area = rgb.width * rgb.height
-                if area > best_area:
-                    best_area = area
-                    best_img = rgb
+                if needs_orient:
+                    rgb = apply_orientation(rgb, info.orientation)
+                return rgb
         except Exception:
             continue
 
-    if best_img is None:
-        return None
-
-    min_useful = min(512, max(64, int(max(info.display_width, info.display_height) * 0.45)))
-    if max(best_img.width, best_img.height) < min_useful:
-        return None
-
-    # Apply IFD0 orientation if the embedded preview is stored unoriented
-    unoriented_w = max(1, int(round(info.default_crop_size[0])))
-    unoriented_h = max(1, int(round(info.default_crop_size[1])))
-    if info.orientation in (5, 6, 7, 8):
-        prev_landscape = best_img.width >= best_img.height
-        unoriented_landscape = unoriented_w >= unoriented_h
-        if prev_landscape == unoriented_landscape and unoriented_w != unoriented_h:
-            best_img = apply_orientation(best_img, info.orientation)
-    elif info.orientation in (2, 3, 4):
-        best_img = apply_orientation(best_img, info.orientation)
-
-    # Guard against stale embedded previews whose aspect ratio disagrees with
-    # the effective crop OR whose pixel dimensions exceed the effective crop
-    # (e.g. same-aspect XMP crs:Crop without updated embedded JPEG).
-    disp_ratio = info.display_width / max(1, info.display_height)
-    prev_ratio = best_img.width / max(1, best_img.height)
-    if abs(prev_ratio - disp_ratio) / max(prev_ratio, disp_ratio, 1e-6) > 0.03:
-        return None
-    if best_img.width > info.display_width + 4 or best_img.height > info.display_height + 4:
-        return None
-
-    return best_img
+    return None
 
 
 def _tone_map_linear_rgb_to_srgb8(rgb: np.ndarray, is_float_hdr: bool) -> np.ndarray:
@@ -321,18 +370,21 @@ def render_dng_preview(
     max_dim: int = 2048,
     info: DngInfo | None = None,
 ) -> tuple[Image.Image, DngInfo]:
-    """Render an upright, tone-mapped RGB PIL preview image for a DNG file."""
-    from .cropper import inspect_dng
+    """Render an upright, tone-mapped RGB PIL preview image for a DNG file.
+
+    Parses the DNG headers only once via seek-based parse_dng(load_payloads=False).
+    """
+    from .cropper import inspect_dng_from_doc
 
     file_path = Path(path)
-    dng_info = info if info is not None else inspect_dng(file_path)
     doc = parse_dng(file_path, load_payloads=False)
+    dng_info = info if info is not None else inspect_dng_from_doc(doc, file_path)
     raw_ifd = doc.find_raw_ifd()
 
     img: Image.Image | None = None
     # For float HDR DNGs, prefer HDR-aware tone mapping unless a high-res preview exists
     if not dng_info.hdr_info.is_float_hdr:
-        img = _try_extract_embedded_jpeg_preview(doc, dng_info)
+        img = _try_extract_embedded_jpeg_preview(doc, dng_info, max_dim=max_dim)
 
     if img is None and not dng_info.hdr_info.is_float_hdr:
         img = _render_via_rawpy(file_path, dng_info, max_dim)
@@ -347,19 +399,94 @@ def render_dng_preview(
     return (img, dng_info)
 
 
-class PreviewCache:
-    """Thread-safe bounded LRU cache for rendered DNG previews & JPEG bytes."""
+class _SingleflightSlot:
+    """Coalesces concurrent identical cache misses so disk I/O is never duplicated."""
 
-    def __init__(self, max_items: int = 24) -> None:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+
+
+class PreviewCache:
+    """Thread-safe bounded LRU cache for DngInfo, rendered previews, and JPEG bytes.
+
+    Includes singleflight deduplication and bounded I/O concurrency to prevent
+    head thrashing on mechanical HDDs.
+    """
+
+    def __init__(
+        self,
+        max_items: int = 24,
+        max_info_items: int = 256,
+        max_concurrent_renders: int = 2,
+    ) -> None:
         self._max_items = max(1, max_items)
+        self._max_info_items = max(16, max_info_items)
         self._lock = threading.Lock()
+        self._render_sem = threading.BoundedSemaphore(max(1, max_concurrent_renders))
+        self._info_cache: OrderedDict[tuple[str, int, int], DngInfo] = OrderedDict()
         self._cache: OrderedDict[tuple[str, int, int, int], tuple[Image.Image, DngInfo]] = OrderedDict()
         self._jpeg_cache: OrderedDict[tuple[str, int, int, int, int], bytes] = OrderedDict()
+        self._inflight: dict[tuple[Any, ...], _SingleflightSlot] = {}
+
+    def _stat_path(self, path: Path) -> tuple[Path, int, int]:
+        resolved = path if path.is_absolute() else path.resolve()
+        st = resolved.stat()
+        return (resolved, st.st_mtime_ns, st.st_size)
+
+    def get_info(self, path: Path) -> DngInfo:
+        """Return cached DngInfo, parsing headers at most once per file version."""
+        from .cropper import inspect_dng
+
+        resolved, mtime_ns, size = self._stat_path(Path(path))
+        ikey = (str(resolved), mtime_ns, size)
+        sf_key = ("info", ikey)
+
+        with self._lock:
+            cached = self._info_cache.get(ikey)
+            if cached is not None:
+                self._info_cache.move_to_end(ikey)
+                return cached
+            existing = self._inflight.get(sf_key)
+            if existing is None:
+                slot = _SingleflightSlot()
+                self._inflight[sf_key] = slot
+                owner = True
+            else:
+                slot = existing
+                owner = False
+
+        if not owner:
+            slot.event.wait()
+            if slot.error is not None:
+                raise slot.error
+            return slot.value
+
+        try:
+            info = inspect_dng(resolved)
+            with self._lock:
+                self._info_cache[ikey] = info
+                self._info_cache.move_to_end(ikey)
+                while len(self._info_cache) > self._max_info_items:
+                    self._info_cache.popitem(last=False)
+            slot.value = info
+            return info
+        except BaseException as exc:
+            slot.error = exc
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(sf_key, None)
+            slot.event.set()
 
     def get_preview(self, path: Path, max_dim: int = 2048) -> tuple[Image.Image, DngInfo]:
-        resolved = Path(path).resolve()
-        stat = resolved.stat()
-        key = (str(resolved), stat.st_mtime_ns, stat.st_size, max_dim)
+        resolved, mtime_ns, size = self._stat_path(Path(path))
+        path_str = str(resolved)
+        ikey = (path_str, mtime_ns, size)
+        key = (path_str, mtime_ns, size, max_dim)
+        sf_key = ("preview", key)
+
         with self._lock:
             cached = self._cache.get(key)
             if cached is not None:
@@ -369,9 +496,9 @@ class PreviewCache:
             # Reuse a larger already-cached preview for the same file instead of re-decoding RAW
             for (c_path, c_mtime, c_size, c_dim), (c_img, c_info) in reversed(self._cache.items()):
                 if (
-                    c_path == str(resolved)
-                    and c_mtime == stat.st_mtime_ns
-                    and c_size == stat.st_size
+                    c_path == path_str
+                    and c_mtime == mtime_ns
+                    and c_size == size
                     and c_dim >= max_dim
                 ):
                     resized = c_img.copy()
@@ -383,13 +510,43 @@ class PreviewCache:
                         self._cache.popitem(last=False)
                     return (resized, c_info)
 
-        result = render_dng_preview(resolved, max_dim=max_dim)
-        with self._lock:
-            self._cache[key] = result
-            self._cache.move_to_end(key)
-            while len(self._cache) > self._max_items:
-                self._cache.popitem(last=False)
-        return result
+            cached_info = self._info_cache.get(ikey)
+            existing = self._inflight.get(sf_key)
+            if existing is None:
+                slot = _SingleflightSlot()
+                self._inflight[sf_key] = slot
+                owner = True
+            else:
+                slot = existing
+                owner = False
+
+        if not owner:
+            slot.event.wait()
+            if slot.error is not None:
+                raise slot.error
+            return slot.value
+
+        try:
+            with self._render_sem:
+                result = render_dng_preview(resolved, max_dim=max_dim, info=cached_info)
+            with self._lock:
+                self._cache[key] = result
+                self._cache.move_to_end(key)
+                while len(self._cache) > self._max_items:
+                    self._cache.popitem(last=False)
+                self._info_cache[ikey] = result[1]
+                self._info_cache.move_to_end(ikey)
+                while len(self._info_cache) > self._max_info_items:
+                    self._info_cache.popitem(last=False)
+            slot.value = result
+            return result
+        except BaseException as exc:
+            slot.error = exc
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(sf_key, None)
+            slot.event.set()
 
     def get_preview_jpeg_bytes(
         self,
@@ -398,28 +555,53 @@ class PreviewCache:
         quality: int = 90,
     ) -> bytes:
         """Return cached JPEG-encoded preview bytes for fast WebUI serving."""
-        resolved = Path(path).resolve()
-        stat = resolved.stat()
-        jkey = (str(resolved), stat.st_mtime_ns, stat.st_size, max_dim, quality)
+        resolved, mtime_ns, size = self._stat_path(Path(path))
+        jkey = (str(resolved), mtime_ns, size, max_dim, quality)
+        sf_key = ("jpeg", jkey)
+
         with self._lock:
             cached_bytes = self._jpeg_cache.get(jkey)
             if cached_bytes is not None:
                 self._jpeg_cache.move_to_end(jkey)
                 return cached_bytes
+            existing = self._inflight.get(sf_key)
+            if existing is None:
+                slot = _SingleflightSlot()
+                self._inflight[sf_key] = slot
+                owner = True
+            else:
+                slot = existing
+                owner = False
 
-        img, _ = self.get_preview(resolved, max_dim=max_dim)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, progressive=True)
-        jpeg_bytes = buf.getvalue()
+        if not owner:
+            slot.event.wait()
+            if slot.error is not None:
+                raise slot.error
+            return slot.value
 
-        with self._lock:
-            self._jpeg_cache[jkey] = jpeg_bytes
-            self._jpeg_cache.move_to_end(jkey)
-            while len(self._jpeg_cache) > self._max_items * 2:
-                self._jpeg_cache.popitem(last=False)
-        return jpeg_bytes
+        try:
+            img, _ = self.get_preview(resolved, max_dim=max_dim)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, progressive=True)
+            jpeg_bytes = buf.getvalue()
+
+            with self._lock:
+                self._jpeg_cache[jkey] = jpeg_bytes
+                self._jpeg_cache.move_to_end(jkey)
+                while len(self._jpeg_cache) > self._max_items * 2:
+                    self._jpeg_cache.popitem(last=False)
+            slot.value = jpeg_bytes
+            return jpeg_bytes
+        except BaseException as exc:
+            slot.error = exc
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(sf_key, None)
+            slot.event.set()
 
     def clear(self) -> None:
         with self._lock:
+            self._info_cache.clear()
             self._cache.clear()
             self._jpeg_cache.clear()

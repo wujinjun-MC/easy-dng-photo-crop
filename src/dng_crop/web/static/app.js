@@ -33,7 +33,10 @@
       exposure: 0,
     },
     files: [],
+    fileByName: new Map(),      // filename -> fileEntry (O(1) lookup)
     filteredFiles: [],
+    fileIndexByName: new Map(), // filename -> index in filteredFiles
+    fileRowByName: new Map(),   // filename -> <li> DOM node (O(1) updates)
     currentIndex: -1,
     currentFilename: null,
     currentInfo: null,
@@ -68,6 +71,8 @@
     preloadSession: 0,
     preloadPending: [],
     preloadActive: 0,
+    preloadDelayTimer: null,
+    activeInfoAbort: null,
     queuePending: 0,
     inFlightEnqueues: 0,
     seenFinishedJobIds: new Set(),
@@ -232,7 +237,7 @@
     app.rememberedCrops.set(key, rect ? { ...rect } : null);
     const hasNow = rect != null;
     if (hadBefore !== hasNow) {
-      renderFileList();
+      updateFileListRow(app.currentFilename);
     }
   }
 
@@ -868,7 +873,7 @@
   }
 
   function fileVersionTag(filename) {
-    const entry = app.files.find((f) => f.name === filename);
+    const entry = app.fileByName.get(filename);
     return entry ? `${entry.mtime_ns || 0}-${entry.size || 0}` : "0";
   }
 
@@ -878,25 +883,26 @@
     return `/api/files/${encodeURIComponent(filename)}/preview?tier=${tier}&max_dim=${dim}&v=${encodeURIComponent(v)}`;
   }
 
-  function fetchFileInfoCached(filename, forceRefresh = false) {
+  function fetchFileInfoCached(filename, forceRefresh = false, signal = null) {
     const key = `${app.workDir}|${filename}|${fileVersionTag(filename)}`;
     if (!forceRefresh) {
       const cached = lruGet(app.infoCache, key);
       if (cached) return Promise.resolve(cached);
     }
     const inflightKey = `info|${key}`;
-    if (!forceRefresh && app.inflightLoads.has(inflightKey)) {
+    if (!forceRefresh && !signal && app.inflightLoads.has(inflightKey)) {
       return app.inflightLoads.get(inflightKey);
     }
-    const p = apiJson(`/api/files/${encodeURIComponent(filename)}/info`)
+    const fetchOpts = signal ? { signal } : {};
+    const p = apiJson(`/api/files/${encodeURIComponent(filename)}/info`, fetchOpts)
       .then((payload) => {
-        lruSet(app.infoCache, key, payload, 48);
+        lruSet(app.infoCache, key, payload, 64);
         return payload;
       })
       .finally(() => {
-        app.inflightLoads.delete(inflightKey);
+        if (!signal) app.inflightLoads.delete(inflightKey);
       });
-    app.inflightLoads.set(inflightKey, p);
+    if (!signal) app.inflightLoads.set(inflightKey, p);
     return p;
   }
 
@@ -932,9 +938,14 @@
 
   // Preload previous 2 + next 5 photos (closest forward first: +1, +2, -1, +3, +4, +5, -2).
   // Remote clients preload lightweight thumbnails only; localhost preloads full previews.
+  // Uses gentle sequential concurrency (1 at a time) + short settle delay to avoid HDD head thrashing.
   function schedulePreloadWindow(centerIdx) {
     app.preloadSession += 1;
     const session = app.preloadSession;
+    if (app.preloadDelayTimer !== null) {
+      clearTimeout(app.preloadDelayTimer);
+      app.preloadDelayTimer = null;
+    }
     const offsets = [1, 2, -1, 3, 4, 5, -2];
     const preloadTier = app.isRemote ? "thumb" : "full";
     const tasks = [];
@@ -947,25 +958,33 @@
     }
 
     app.preloadPending = tasks;
-    pumpPreloadQueue();
+    app.preloadDelayTimer = setTimeout(() => {
+      app.preloadDelayTimer = null;
+      if (session === app.preloadSession) {
+        pumpPreloadQueue();
+      }
+    }, 120);
   }
 
   function pumpPreloadQueue() {
-    const MAX_CONCURRENT = 2;
+    const MAX_CONCURRENT = 1;
     while (app.preloadActive < MAX_CONCURRENT && app.preloadPending.length > 0) {
       const task = app.preloadPending.shift();
       if (!task || task.session !== app.preloadSession) continue;
 
       app.preloadActive += 1;
-      Promise.all([
-        fetchFileInfoCached(task.fname).catch(() => null),
-        loadImageTierCached(task.fname, task.tier).catch(() => null),
-      ]).finally(() => {
-        app.preloadActive = Math.max(0, app.preloadActive - 1);
-        if (task.session === app.preloadSession) {
-          pumpPreloadQueue();
-        }
-      });
+      fetchFileInfoCached(task.fname)
+        .catch(() => null)
+        .then(() => {
+          if (task.session !== app.preloadSession) return null;
+          return loadImageTierCached(task.fname, task.tier).catch(() => null);
+        })
+        .finally(() => {
+          app.preloadActive = Math.max(0, app.preloadActive - 1);
+          if (task.session === app.preloadSession) {
+            pumpPreloadQueue();
+          }
+        });
     }
   }
 
@@ -997,6 +1016,10 @@
       els.exposureReadout.textContent = formatEv(ev);
     }
     app.files = data.files || [];
+    app.fileByName = new Map();
+    for (const f of app.files) {
+      app.fileByName.set(f.name, f);
+    }
 
     els.inputWorkDir.value = app.workDir;
     els.inputOutputDir.value = app.outputDir;
@@ -1031,12 +1054,72 @@
       return;
     }
 
-    if (selectFirst || !app.currentFilename || !app.filteredFiles.some((f) => f.name === app.currentFilename)) {
+    if (selectFirst || !app.currentFilename || !app.fileIndexByName.has(app.currentFilename)) {
       selectFileByIndex(0);
     } else {
-      const idx = app.filteredFiles.findIndex((f) => f.name === app.currentFilename);
-      app.currentIndex = idx;
-      renderFileList();
+      app.currentIndex = app.fileIndexByName.get(app.currentFilename);
+    }
+  }
+
+  function buildFileListRow(f) {
+    const li = document.createElement("li");
+    li.className = "file-item" + (f.name === app.currentFilename ? " active" : "");
+    li.dataset.filename = f.name;
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "file-item-name";
+    nameSpan.textContent = f.name;
+    nameSpan.title = f.name;
+    li.appendChild(nameSpan);
+
+    const badgesWrap = document.createElement("span");
+    badgesWrap.className = "file-item-badges";
+    li.appendChild(badgesWrap);
+
+    syncFileRowBadges(li, f);
+    return li;
+  }
+
+  function syncFileRowBadges(li, f) {
+    const badgesWrap = li.querySelector(".file-item-badges");
+    if (!badgesWrap) return;
+    badgesWrap.textContent = "";
+
+    const hasCrop = app.rememberedCrops.get(cropMemoryKey(f.name)) != null;
+    if (hasCrop) {
+      const cropMark = document.createElement("span");
+      cropMark.className = "file-item-crop-mark";
+      cropMark.textContent = "✂";
+      cropMark.title = "Has remembered crop region";
+      badgesWrap.appendChild(cropMark);
+    }
+
+    if (f.saved_count > 0) {
+      const badge = document.createElement("span");
+      badge.className = "file-item-badge";
+      badge.textContent = `✓ ${f.saved_count}`;
+      badgesWrap.appendChild(badge);
+    }
+  }
+
+  function updateFileListRow(filename) {
+    const li = app.fileRowByName.get(filename);
+    const f = app.fileByName.get(filename);
+    if (!li || !f) return;
+    syncFileRowBadges(li, f);
+  }
+
+  function updateActiveFileHighlight(prevFilename, nextFilename) {
+    if (prevFilename && prevFilename !== nextFilename) {
+      const prevLi = app.fileRowByName.get(prevFilename);
+      if (prevLi) prevLi.classList.remove("active");
+    }
+    if (nextFilename) {
+      const nextLi = app.fileRowByName.get(nextFilename);
+      if (nextLi) {
+        nextLi.classList.add("active");
+        nextLi.scrollIntoView({ block: "nearest" });
+      }
     }
   }
 
@@ -1046,44 +1129,31 @@
       ? app.files.filter((f) => f.name.toLowerCase().includes(query))
       : [...app.files];
 
+    app.fileIndexByName = new Map();
+    app.fileRowByName = new Map();
     els.fileCountLabel.textContent = `DNG Files (${app.filteredFiles.length})`;
-    els.fileList.innerHTML = "";
-    app.filteredFiles.forEach((f, idx) => {
-      const li = document.createElement("li");
-      li.className = "file-item" + (f.name === app.currentFilename ? " active" : "");
-      const nameSpan = document.createElement("span");
-      nameSpan.className = "file-item-name";
-      nameSpan.textContent = f.name;
-      nameSpan.title = f.name;
-      li.appendChild(nameSpan);
 
-      const badgesWrap = document.createElement("span");
-      badgesWrap.className = "file-item-badges";
-
-      const hasCrop = app.rememberedCrops.get(cropMemoryKey(f.name)) != null;
-      if (hasCrop) {
-        const cropMark = document.createElement("span");
-        cropMark.className = "file-item-crop-mark";
-        cropMark.textContent = "✂";
-        cropMark.title = "Has remembered crop region";
-        badgesWrap.appendChild(cropMark);
-      }
-
-      if (f.saved_count > 0) {
-        const badge = document.createElement("span");
-        badge.className = "file-item-badge";
-        badge.textContent = `✓ ${f.saved_count}`;
-        badgesWrap.appendChild(badge);
-      }
-
-      if (badgesWrap.childNodes.length > 0) {
-        li.appendChild(badgesWrap);
-      }
-
-      li.addEventListener("click", () => selectFileByIndex(idx));
-      els.fileList.appendChild(li);
-    });
+    const frag = document.createDocumentFragment();
+    for (let idx = 0; idx < app.filteredFiles.length; idx++) {
+      const f = app.filteredFiles[idx];
+      app.fileIndexByName.set(f.name, idx);
+      const li = buildFileListRow(f);
+      app.fileRowByName.set(f.name, li);
+      frag.appendChild(li);
+    }
+    els.fileList.textContent = "";
+    els.fileList.appendChild(frag);
   }
+
+  // Event delegation: 1 click listener for hundreds/thousands of file rows
+  els.fileList.addEventListener("click", (e) => {
+    const li = e.target.closest("li.file-item");
+    if (!li || !li.dataset.filename) return;
+    const idx = app.fileIndexByName.get(li.dataset.filename);
+    if (typeof idx === "number") {
+      selectFileByIndex(idx);
+    }
+  });
 
   function renderInfoCard(info, nextName) {
     els.hdrBadges.innerHTML = "";
@@ -1123,12 +1193,20 @@
 
   async function selectFileByIndex(idx) {
     if (idx < 0 || idx >= app.filteredFiles.length) return;
+    const prevFilename = app.currentFilename;
     // Save outgoing image's crop selection before navigating away
-    if (app.currentFilename && app.fullWidth > 0) {
-      app.rememberedCrops.set(
-        cropMemoryKey(app.currentFilename),
-        app.cropRect ? { ...app.cropRect } : null
-      );
+    if (prevFilename && app.fullWidth > 0) {
+      const key = cropMemoryKey(prevFilename);
+      const hadBefore = app.rememberedCrops.get(key) != null;
+      app.rememberedCrops.set(key, app.cropRect ? { ...app.cropRect } : null);
+      if (hadBefore !== (app.cropRect != null)) {
+        updateFileListRow(prevFilename);
+      }
+    }
+
+    if (app.activeInfoAbort) {
+      app.activeInfoAbort.abort();
+      app.activeInfoAbort = null;
     }
 
     app.navToken += 1;
@@ -1143,11 +1221,15 @@
     app.preCreateCropSnapshot = null;
     app.viewDirtySinceAutoZoom = false;
     syncCoordInputs();
-    renderFileList();
+    updateActiveFileHighlight(prevFilename, filename);
 
     // Pause background preloads while the actively selected image loads
     app.preloadSession += 1;
     app.preloadPending = [];
+    if (app.preloadDelayTimer !== null) {
+      clearTimeout(app.preloadDelayTimer);
+      app.preloadDelayTimer = null;
+    }
 
     const verKey = `${app.workDir}|${filename}|${fileVersionTag(filename)}`;
     const hasCachedFull = app.fullImgCache.has(verKey);
@@ -1157,8 +1239,11 @@
       setStatus(`Loading ${filename}…`);
     }
 
+    const infoController = new AbortController();
+    app.activeInfoAbort = infoController;
+
     try {
-      const infoPayload = await fetchFileInfoCached(filename);
+      const infoPayload = await fetchFileInfoCached(filename, false, infoController.signal);
       if (app.navToken !== myNavToken || app.currentFilename !== filename) return;
       app.currentInfo = infoPayload.info;
       app.fullWidth = infoPayload.info.display_width;
@@ -1233,6 +1318,7 @@
       );
       schedulePreloadWindow(idx);
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       if (app.navToken !== myNavToken) return;
       setOverlayMsg(`Error loading ${filename}:\n${err.message}`);
       setStatus(`Error: ${err.message}`);
@@ -1326,12 +1412,13 @@
       try {
         const data = await apiJson("/api/queue");
         if (data.saved_counts) {
-          app.files.forEach((f) => {
-            if (Object.prototype.hasOwnProperty.call(data.saved_counts, f.name)) {
-              f.saved_count = data.saved_counts[f.name];
+          for (const [fname, newCnt] of Object.entries(data.saved_counts)) {
+            const entry = app.fileByName.get(fname);
+            if (entry && entry.saved_count !== newCnt) {
+              entry.saved_count = newCnt;
+              updateFileListRow(fname);
             }
-          });
-          renderFileList();
+          }
         }
         updateQueueUi(data.queue, true);
       } catch (_err) {

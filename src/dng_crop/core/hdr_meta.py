@@ -165,8 +165,7 @@ def detect_hdr_info(doc: TiffDocument, raw_ifd: TiffIfd) -> HdrInfo:
 
     has_preview_mpf = False
     for prev_ifd in doc.find_preview_ifds():
-        jpeg_bytes = _extract_raw_preview_jpeg_bytes(prev_ifd, doc)
-        if jpeg_bytes is not None and _find_mpf_second_jpeg_offset(jpeg_bytes) is not None:
+        if _preview_ifd_has_mpf_gainmap(prev_ifd, doc):
             has_preview_mpf = True
             break
 
@@ -616,9 +615,8 @@ def apply_xmp_hdr_settings(
     )
 
 
-def _extract_raw_preview_jpeg_bytes(ifd: TiffIfd, doc: TiffDocument) -> bytes | None:
-    if ifd.jpeg_interchange_bytes is not None:
-        return ifd.jpeg_interchange_bytes
+def _get_preview_jpeg_span(ifd: TiffIfd, doc: TiffDocument) -> tuple[int, int] | None:
+    """Return (file_offset, byte_length) of an embedded JPEG preview without reading it."""
     from .tiff_dng import (
         TAG_COMPRESSION,
         TAG_JPEG_INTERCHANGE_FORMAT,
@@ -630,17 +628,52 @@ def _extract_raw_preview_jpeg_bytes(ifd: TiffIfd, doc: TiffDocument) -> bytes | 
     j_off = int_list(ifd.get_tag(TAG_JPEG_INTERCHANGE_FORMAT), doc.endian)
     j_len = int_list(ifd.get_tag(TAG_JPEG_INTERCHANGE_LENGTH), doc.endian)
     if j_off and j_len and j_off[0] > 0 and j_len[0] > 0:
-        return doc.raw_file_bytes[j_off[0] : j_off[0] + j_len[0]]
+        return (j_off[0], j_len[0])
 
     comp = int_list(ifd.get_tag(TAG_COMPRESSION), doc.endian)
     if comp and comp[0] in (6, 7):
         s_off = int_list(ifd.get_tag(TAG_STRIP_OFFSETS), doc.endian)
         s_cnt = int_list(ifd.get_tag(TAG_STRIP_BYTE_COUNTS), doc.endian)
-        if s_off and s_cnt and len(s_off) == 1:
-            chunk = doc.raw_file_bytes[s_off[0] : s_off[0] + s_cnt[0]]
-            if chunk.startswith(b"\xff\xd8"):
-                return chunk
+        if s_off and s_cnt and len(s_off) == 1 and s_cnt[0] > 2:
+            return (s_off[0], s_cnt[0])
     return None
+
+
+def _extract_raw_preview_jpeg_bytes(ifd: TiffIfd, doc: TiffDocument) -> bytes | None:
+    if ifd.jpeg_interchange_bytes is not None:
+        return ifd.jpeg_interchange_bytes
+
+    span = _get_preview_jpeg_span(ifd, doc)
+    if span is None:
+        return None
+    offset, length = span
+    chunk = doc.read_range(offset, length)
+    if chunk.startswith(b"\xff\xd8"):
+        return chunk
+    return None
+
+
+def _preview_ifd_has_mpf_gainmap(ifd: TiffIfd, doc: TiffDocument) -> bool:
+    """Fast MPF GainMap check that avoids reading multi-MB JPEGs when no MPF header exists."""
+    if ifd.jpeg_interchange_bytes is not None:
+        return _find_mpf_second_jpeg_offset(ifd.jpeg_interchange_bytes) is not None
+
+    span = _get_preview_jpeg_span(ifd, doc)
+    if span is None:
+        return False
+    offset, length = span
+    # Small previews (<= 256 KB) can be scanned directly; large previews check header first
+    if length <= 262144:
+        chunk = doc.read_range(offset, length)
+        return chunk.startswith(b"\xff\xd8") and _find_mpf_second_jpeg_offset(chunk) is not None
+
+    head = doc.read_range(offset, 65536)
+    if not head.startswith(b"\xff\xd8"):
+        return False
+    if b"MPF\x00" not in head and b"hdrgm" not in head:
+        return False
+    full = doc.read_range(offset, length)
+    return _find_mpf_second_jpeg_offset(full) is not None
 
 
 def _find_mpf_second_jpeg_offset(jpeg_bytes: bytes) -> int | None:

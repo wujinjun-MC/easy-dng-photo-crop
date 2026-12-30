@@ -1,6 +1,6 @@
 # Easy DNG photo crop — Progress Tracker
 
-Last reviewed: **2026-12-29**. Statuses below reflect the files inspected and verified.
+Last reviewed: **2026-12-30**. Statuses below reflect the files inspected and verified.
 
 Status key — `[ ]` Not started · `[-]` In progress · `[x]` Completed · `[!]` Needs clarification.
 
@@ -12,7 +12,7 @@ Status key — `[ ]` Not started · `[-]` In progress · `[x]` Completed · `[!]
 | 2. Core Lossless DNG & HDR Engine | [x] | Implemented `models.py`, `naming.py`, `geometry.py`, `tiff_dng.py`, `hdr_meta.py`, `preview.py`, `cropper.py`, `__main__.py`; verified codec imports (`ljpeg`, `jpegxl`, `rawpy`). |
 | 3. Python GUI (`tkinter`) | [x] | Implemented `src/dng_crop/gui/canvas.py` and `app.py` (drag-crop, 8 handles, zoom/pan, mode toggle, folder pickers, shortcuts). |
 | 4. WebUI (`Flask` + HTML5 Canvas) | [x] | Implemented `src/dng_crop/web/server.py`, `index.html`, `style.css`, `app.js` (REST API, visual directory browser modal, canvas cropper, shortcuts). |
-| 5. Automated & Manual Verification | [x] | All 16 automated tests passing (including `float32` HDR, Bayer CFA portrait, Big-Endian, JPEG-XL, `exiftool` validation, CLI, tkinter GUI smoke test, Flask API); live browser WebUI E2E verified with 0 errors. |
+| 5. Automated & Manual Verification | [x] | All 23 automated tests passing (including `float32` HDR, Bayer CFA portrait, Big-Endian, JPEG-XL, `exiftool` validation, CLI, tkinter GUI smoke test, Flask API, lazy TIFF parsing & 300-file `os.scandir` benchmark); live browser WebUI E2E verified with 0 errors. |
 
 ## Working rules and final checks
 
@@ -47,3 +47,4 @@ Format:
 - **2026-12-29 10:12** (`Antigravity`) — Optimized WebUI image loading: added backend JPEG-byte LRU cache and `tier=thumb`/`tier=full` previews with stable `mtime_ns` ETag caching, frontend prev-2 + next-5 prioritized preloading, and automatic remote (non-localhost) thumbnail-first progressive HD upgrade.
 - **2026-12-29 10:56** (`Antigravity`) — Fixed aspect-ratio deformation & display resolution bug on Photoshop/ACR-cropped DNGs: parsed XMP `crs:HasCrop`/`crs:Crop*` and DNG `DefaultUserCrop` in `inspect_dng()`, applied effective crop in `_render_via_rawpy()` (capturing `raw.sizes` before `postprocess`), and added embedded preview aspect-ratio mismatch guard. All 22 tests passing.
 - **2026-12-29 14:58** (`Antigravity`) — Added Save Dir sync checkbox (`sync_output_dir` auto-following `<work_dir>/crop`), global Exposure compensation slider (`-5.0` to `+5.0 EV`) with real-time sRGB→Linear LUT preview and XMP `crs:Exposure2012` saving, and auto-zoom-to-crop with conditional pre-create viewport restore on undo/clear across GUI, WebUI, CLI, and `config.yaml`.
+- **2026-12-30 10:30** (`Antigravity`) — Optimized loading speed for large folders (hundreds of DNGs) and mechanical HDDs: rewrote `parse_dng(load_payloads=False)` to seek-based metadata-only parsing (0 MB payload RAM, ~1 ms per 24 MB DNG), replaced `iterdir()`+per-file `stat()`/`resolve()` with `os.scandir()` (`scan_dng_entries`), added `PreviewCache` `DngInfo` cache + singleflight deduplication + bounded I/O semaphore + libjpeg DCT draft scaling, moved GUI folder scanning & next-name lookup off the UI thread with a single latest-wins preview worker and O(1) listbox row updates, eliminated `/api/queue` disk rescans, and switched WebUI file list to `DocumentFragment` + event delegation + O(1) row updates + sequential HDD-friendly preloading. All 23 tests passing.

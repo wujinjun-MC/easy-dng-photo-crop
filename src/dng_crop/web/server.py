@@ -5,6 +5,7 @@ import os
 import string
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,14 @@ from typing import Any
 from flask import Flask, Response, jsonify, render_template, request
 
 from ..core.config import AppConfig, load_config, save_config
-from ..core.cropper import crop_dng, get_codec_capabilities, inspect_dng
+from ..core.cropper import crop_dng, get_codec_capabilities
 from ..core.models import CropMode, CropRect, DngSaveOptions
-from ..core.naming import DEFAULT_CROP_SUBDIR, get_next_output_path, scan_dng_files
+from ..core.naming import (
+    DEFAULT_CROP_SUBDIR,
+    _existing_lower_names,
+    get_next_output_path,
+    scan_dng_entries,
+)
 from ..core.preview import PreviewCache
 from ..core.save_queue import AsyncSaveQueue, SaveJob
 
@@ -31,7 +37,33 @@ class WebState:
     app_config: AppConfig
     save_queue: AsyncSaveQueue
     saved_counts: dict[str, int] = field(default_factory=dict)
+    out_names_cache_dir: Path | None = None
+    out_names_cache_ts: float = 0.0
+    out_names_cache: set[str] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _get_cached_output_names(state: WebState, output_dir: Path, ttl: float = 2.0) -> set[str]:
+    """Return cached lowercase filenames in output_dir to avoid repeated scandir during preloads."""
+    now = time.monotonic()
+    with state.lock:
+        if (
+            state.out_names_cache_dir == output_dir
+            and (now - state.out_names_cache_ts) < ttl
+        ):
+            return set(state.out_names_cache)
+
+    names = _existing_lower_names(output_dir)
+    with state.lock:
+        state.out_names_cache_dir = output_dir
+        state.out_names_cache_ts = now
+        state.out_names_cache = names
+        return set(names)
+
+
+def _invalidate_output_names_cache(state: WebState) -> None:
+    with state.lock:
+        state.out_names_cache_ts = 0.0
 
 
 def _list_windows_drives() -> list[str]:
@@ -46,16 +78,25 @@ def _list_windows_drives() -> list[str]:
 
 
 def _resolve_file_in_work_dir(work_dir: Path, filename: str) -> Path | None:
-    if not filename or Path(filename).name != filename:
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+        or not filename.lower().endswith(".dng")
+    ):
         return None
-    candidate = (work_dir / filename).resolve()
+    candidate = work_dir / filename
     try:
-        candidate.relative_to(work_dir.resolve())
-    except ValueError:
+        if not candidate.is_file():
+            return None
+        if candidate.is_symlink():
+            resolved = candidate.resolve()
+            resolved.relative_to(work_dir.resolve())
+            return resolved
+        return candidate
+    except (OSError, ValueError):
         return None
-    if not candidate.is_file() or candidate.suffix.lower() != ".dng":
-        return None
-    return candidate
 
 
 _LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
@@ -90,24 +131,16 @@ def _serialize_state(state: WebState, is_remote: bool = False) -> dict[str, Any]
         config_path = str(state.app_config.config_path) if state.app_config.config_path else None
         counts = dict(state.saved_counts)
 
-    files = scan_dng_files(work_dir, exclude_dir=output_dir)
-    file_entries = []
-    for fpath in files:
-        try:
-            st = fpath.stat()
-            fsize = st.st_size
-            mtime_ns = st.st_mtime_ns
-        except OSError:
-            fsize = 0
-            mtime_ns = 0
-        file_entries.append(
-            {
-                "name": fpath.name,
-                "size": fsize,
-                "mtime_ns": mtime_ns,
-                "saved_count": counts.get(str(fpath.resolve()), 0),
-            }
-        )
+    entries = scan_dng_entries(work_dir, exclude_dir=output_dir)
+    file_entries = [
+        {
+            "name": item.name,
+            "size": item.size,
+            "mtime_ns": item.mtime_ns,
+            "saved_count": counts.get(str(item.path), 0),
+        }
+        for item in entries
+    ]
 
     return {
         "work_dir": str(work_dir),
@@ -155,6 +188,7 @@ def create_app(
             key = str(job.result.input_path.resolve())
             with st.lock:
                 st.saved_counts[key] = st.saved_counts.get(key, 0) + 1
+                st.out_names_cache_ts = 0.0
 
     save_queue = AsyncSaveQueue(on_job_update=_on_job_update)
     state = WebState(
@@ -167,7 +201,7 @@ def create_app(
         save_queue=save_queue,
     )
     state_holder.append(state)
-    preview_cache = PreviewCache(max_items=28)
+    preview_cache = PreviewCache(max_items=32, max_concurrent_renders=2)
 
     app = Flask(
         __name__,
@@ -223,6 +257,9 @@ def create_app(
             if state.sync_output_dir:
                 state.output_dir = (state.work_dir / DEFAULT_CROP_SUBDIR).resolve()
 
+            if new_work_str is not None or new_out_str is not None or new_sync_out is not None:
+                state.out_names_cache_ts = 0.0
+
             if new_mode_str is not None:
                 try:
                     state.mode = CropMode(str(new_mode_str))
@@ -273,19 +310,21 @@ def create_app(
         subdirs: list[dict[str, Any]] = []
         dng_count_here = 0
         try:
-            for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
-                try:
-                    if entry.is_dir():
-                        subdirs.append(
-                            {
-                                "name": entry.name,
-                                "path": str(entry),
-                            }
-                        )
-                    elif entry.is_file() and entry.suffix.lower() == ".dng":
-                        dng_count_here += 1
-                except OSError:
-                    continue
+            with os.scandir(target) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir():
+                            subdirs.append(
+                                {
+                                    "name": entry.name,
+                                    "path": entry.path,
+                                }
+                            )
+                        elif entry.name.lower().endswith(".dng") and entry.is_file():
+                            dng_count_here += 1
+                    except OSError:
+                        continue
+            subdirs.sort(key=lambda item: item["name"].lower())
         except PermissionError:
             return (jsonify({"error": f"Permission denied: {target}"}), 403)
 
@@ -309,8 +348,13 @@ def create_app(
             return (jsonify({"error": f"DNG file not found: {filename}"}), 404)
 
         try:
-            info = inspect_dng(file_path)
-            next_out = get_next_output_path(file_path, output_dir)
+            info = preview_cache.get_info(file_path)
+            existing_names = _get_cached_output_names(state, output_dir)
+            next_out = get_next_output_path(
+                file_path,
+                output_dir,
+                existing_lower=existing_names,
+            )
         except Exception as exc:
             return (jsonify({"error": str(exc)}), 500)
 
@@ -412,6 +456,7 @@ def create_app(
         with state.lock:
             state.saved_counts[key] = state.saved_counts.get(key, 0) + 1
             saved_cnt = state.saved_counts[key]
+            state.out_names_cache_ts = 0.0
 
         next_out = get_next_output_path(file_path, output_dir)
         return jsonify(
@@ -476,14 +521,14 @@ def create_app(
     def api_queue_status() -> Response:
         with state.lock:
             work_dir = state.work_dir
-            output_dir = state.output_dir
             counts_by_path = dict(state.saved_counts)
 
-        files = scan_dng_files(work_dir, exclude_dir=output_dir)
-        saved_by_name = {
-            f.name: counts_by_path.get(str(f.resolve()), 0)
-            for f in files
-        }
+        # Pure in-memory lookup: zero directory scanning on 450ms queue polls!
+        saved_by_name: dict[str, int] = {}
+        for path_str, cnt in counts_by_path.items():
+            p = Path(path_str)
+            if p.parent == work_dir:
+                saved_by_name[p.name] = cnt
         return jsonify(
             {
                 "queue": state.save_queue.snapshot(),

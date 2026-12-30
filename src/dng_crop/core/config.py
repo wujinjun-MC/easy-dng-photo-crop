@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ _ADOBE_DNG_CONVERTER_CANDIDATES: tuple[str, ...] = (
 )
 
 
+@functools.lru_cache(maxsize=16)
 def detect_adobe_dng_converter(custom_path: str | None = None) -> Path | None:
     """Locate Adobe DNG Converter executable if installed on this machine."""
     if custom_path:

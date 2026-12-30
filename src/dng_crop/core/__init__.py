@@ -21,8 +21,10 @@ from .models import (
 )
 from .naming import (
     DEFAULT_CROP_SUBDIR,
+    ScannedDngFile,
     get_next_output_path,
     reserve_output_path,
+    scan_dng_entries,
     scan_dng_files,
 )
 from .preview import PreviewCache, render_dng_preview
@@ -43,6 +45,7 @@ __all__ = [
     "JpegPreviewSize",
     "PreviewCache",
     "SaveJob",
+    "ScannedDngFile",
     "crop_dng",
     "detect_adobe_dng_converter",
     "find_default_config_path",
@@ -53,5 +56,6 @@ __all__ = [
     "render_dng_preview",
     "reserve_output_path",
     "save_config",
+    "scan_dng_entries",
     "scan_dng_files",
 ]

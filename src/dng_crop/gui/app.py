@@ -20,7 +20,12 @@ from ..core.models import (
     HdrOutputMode,
     JpegPreviewSize,
 )
-from ..core.naming import DEFAULT_CROP_SUBDIR, get_next_output_path, scan_dng_files
+from ..core.naming import (
+    DEFAULT_CROP_SUBDIR,
+    ScannedDngFile,
+    get_next_output_path,
+    scan_dng_entries,
+)
 from ..core.preview import PreviewCache
 from ..core.save_queue import AsyncSaveQueue, SaveJob
 from .canvas import CropCanvas
@@ -126,18 +131,31 @@ class DngCropApp:
             self.output_dir = self.app_config.resolve_output_dir(self.work_dir)
 
         self.files: list[Path] = []
+        self._file_index_by_path: dict[Path, int] = {}
         self.current_index: int = -1
         self.current_info: DngInfo | None = None
         self.saved_counts: dict[Path, int] = {}
         self.remembered_crops: dict[Path, CropRect | None] = {}
         self.undo_stack: list[CropRect | None] = []
         self._last_committed_crop: CropRect | None = None
-        self._preview_cache = PreviewCache(max_items=12)
+        self._preview_cache = PreviewCache(max_items=16, max_concurrent_renders=1)
+        self._scan_generation: int = 0
         self._load_generation: int = 0
         self._nav_generation: int = 0
+        self._next_name_generation: int = 0
         self._updating_spinboxes: bool = False
         self._aspect_swapped: bool = False
         self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._loader_cond = threading.Condition()
+        self._loader_stop: bool = False
+        self._pending_load_req: tuple[int, Path, Path] | None = None
+        self._preload_queue: list[Path] = []
+        self._loader_thread = threading.Thread(
+            target=self._preview_worker_loop,
+            name="DngPreviewLoader",
+            daemon=True,
+        )
+        self._loader_thread.start()
         self.save_queue = AsyncSaveQueue(on_job_update=self._on_queue_job_event_bg)
 
         # Tk variables
@@ -821,7 +839,45 @@ class DngCropApp:
             if 0 <= self.current_index < len(self.files)
             else None
         )
-        self.files = scan_dng_files(self.work_dir, exclude_dir=self.output_dir)
+        self._scan_generation += 1
+        scan_gen = self._scan_generation
+        target_work = self.work_dir
+        target_out = self.output_dir
+
+        # Cancel pending preloads while scanning a new folder
+        with self._loader_cond:
+            self._preload_queue.clear()
+
+        self.lbl_file_count.configure(text="DNG Files (scanning...)")
+        self.var_status.set(f"Scanning {target_work}...")
+
+        def scan_worker() -> None:
+            entries = scan_dng_entries(target_work, exclude_dir=target_out)
+            self._ui_queue.put(
+                lambda: self._on_scan_complete(
+                    scan_gen,
+                    target_work,
+                    entries,
+                    prev_path,
+                    select_first,
+                )
+            )
+
+        threading.Thread(target=scan_worker, name="DngDirScanner", daemon=True).start()
+
+    def _on_scan_complete(
+        self,
+        scan_gen: int,
+        scanned_dir: Path,
+        entries: list[ScannedDngFile],
+        prev_path: Path | None,
+        select_first: bool,
+    ) -> None:
+        if scan_gen != self._scan_generation or scanned_dir != self.work_dir:
+            return
+
+        self.files = [entry.path for entry in entries]
+        self._file_index_by_path = {p: idx for idx, p in enumerate(self.files)}
         self.lbl_file_count.configure(text=f"DNG Files ({len(self.files)})")
         self._rebuild_listbox()
 
@@ -837,23 +893,38 @@ class DngCropApp:
             return
 
         target_idx = 0
-        if not select_first and prev_path in self.files:
-            target_idx = self.files.index(prev_path)
+        if not select_first and prev_path is not None and prev_path in self._file_index_by_path:
+            target_idx = self._file_index_by_path[prev_path]
         self.select_file(target_idx)
+
+    def _format_listbox_label(self, path: Path) -> str:
+        cnt = self.saved_counts.get(path, 0)
+        has_crop = self.remembered_crops.get(path) is not None
+        marks: list[str] = []
+        if cnt > 0:
+            marks.append(f"✓{cnt}")
+        if has_crop:
+            marks.append("✂")
+        prefix = f"[{' '.join(marks)}] " if marks else "  "
+        return f"{prefix}{path.name}"
 
     def _rebuild_listbox(self) -> None:
         self.file_listbox.delete(0, tk.END)
-        for path in self.files:
-            resolved = path.resolve()
-            cnt = self.saved_counts.get(resolved, 0)
-            has_crop = self.remembered_crops.get(resolved) is not None
-            marks: list[str] = []
-            if cnt > 0:
-                marks.append(f"✓{cnt}")
-            if has_crop:
-                marks.append("✂")
-            prefix = f"[{' '.join(marks)}] " if marks else "  "
-            self.file_listbox.insert(tk.END, f"{prefix}{path.name}")
+        if not self.files:
+            return
+        labels = [self._format_listbox_label(path) for path in self.files]
+        self.file_listbox.insert(tk.END, *labels)
+
+    def _update_listbox_row(self, path: Path) -> None:
+        """Update a single listbox row in O(1) without rebuilding all items."""
+        idx = self._file_index_by_path.get(path)
+        if idx is None or idx >= self.file_listbox.size():
+            return
+        is_selected = idx == self.current_index
+        self.file_listbox.delete(idx)
+        self.file_listbox.insert(idx, self._format_listbox_label(path))
+        if is_selected:
+            self.file_listbox.selection_set(idx)
 
     def _on_listbox_select(self, _event: tk.Event) -> None:
         sel = self.file_listbox.curselection()
@@ -870,12 +941,79 @@ class DngCropApp:
         if new_idx != self.current_index:
             self.select_file(new_idx)
 
+    def _preview_worker_loop(self) -> None:
+        """Dedicated single background loader (latest-wins active + sequential preload).
+
+        Prevents unbounded thread spawning and HDD head thrashing when the user
+        scrolls rapidly through hundreds of DNG files.
+        """
+        max_dim = max(512, int(self.app_config.preview_max_dim or 2048))
+        while True:
+            active_req: tuple[int, Path, Path] | None = None
+            preload_path: Path | None = None
+
+            with self._loader_cond:
+                while (
+                    not self._loader_stop
+                    and self._pending_load_req is None
+                    and not self._preload_queue
+                ):
+                    self._loader_cond.wait(timeout=0.5)
+                if self._loader_stop:
+                    return
+                if self._pending_load_req is not None:
+                    active_req = self._pending_load_req
+                    self._pending_load_req = None
+                elif self._preload_queue:
+                    preload_path = self._preload_queue.pop(0)
+
+            if active_req is not None:
+                gen, path, out_dir = active_req
+                try:
+                    img, info = self._preview_cache.get_preview(path, max_dim=max_dim)
+                    next_name = get_next_output_path(path, out_dir).name
+                    self._ui_queue.put(
+                        lambda g=gen, im=img, inf=info, nn=next_name: self._on_preview_loaded(
+                            g,
+                            im,
+                            inf,
+                            nn,
+                            None,
+                        )
+                    )
+                except Exception as exc:
+                    self._ui_queue.put(
+                        lambda g=gen, err=str(exc): self._on_preview_loaded(
+                            g,
+                            None,
+                            None,
+                            None,
+                            err,
+                        )
+                    )
+            elif preload_path is not None:
+                try:
+                    self._preview_cache.get_preview(preload_path, max_dim=max_dim)
+                except Exception:
+                    pass
+
+    def _schedule_gui_preload(self, center_idx: int) -> None:
+        """Queue gentle sequential preload of nearest neighbors (+1, +2, -1)."""
+        neighbors: list[Path] = []
+        for off in (1, 2, -1):
+            idx = center_idx + off
+            if 0 <= idx < len(self.files):
+                neighbors.append(self.files[idx])
+        with self._loader_cond:
+            self._preload_queue = neighbors
+            self._loader_cond.notify()
+
     def select_file(self, index: int) -> None:
         if not (0 <= index < len(self.files)):
             return
         # Remember current photo's crop rect before navigating away
         if self.current_info is not None:
-            self.remembered_crops[self.current_info.path.resolve()] = self.canvas.get_crop_rect()
+            self.remembered_crops[self.current_info.path] = self.canvas.get_crop_rect()
 
         self._nav_generation += 1
         self.current_index = index
@@ -890,22 +1028,17 @@ class DngCropApp:
         gen = self._load_generation
         self.var_status.set(f"Loading {path.name}...")
 
-        def worker() -> None:
-            try:
-                img, info = self._preview_cache.get_preview(path, max_dim=2048)
-                self._ui_queue.put(lambda: self._on_preview_loaded(gen, img, info, None))
-            except Exception as exc:
-                self._ui_queue.put(
-                    lambda err=str(exc): self._on_preview_loaded(gen, None, None, err)
-                )
-
-        threading.Thread(target=worker, daemon=True).start()
+        with self._loader_cond:
+            self._pending_load_req = (gen, path, self.output_dir)
+            self._preload_queue.clear()
+            self._loader_cond.notify()
 
     def _on_preview_loaded(
         self,
         gen: int,
         image: object | None,
         info: DngInfo | None,
+        next_output_name: str | None,
         error: str | None,
     ) -> None:
         if gen != self._load_generation:
@@ -919,7 +1052,7 @@ class DngCropApp:
             return
 
         self.current_info = info
-        remembered = self.remembered_crops.get(info.path.resolve())
+        remembered = self.remembered_crops.get(info.path)
         self.canvas.set_image(
             preview_image=image,  # type: ignore[arg-type]
             full_width=info.display_width,
@@ -930,15 +1063,20 @@ class DngCropApp:
         restored = self.canvas.get_crop_rect()
         self._last_committed_crop = restored
         self._apply_aspect_ratio()
-        self._update_info_card(info)
+        self._update_info_card(info, next_output_name=next_output_name)
         self._sync_coord_vars(restored)
         restored_note = " (restored previous crop)" if restored is not None else " — Drag on image to crop"
         self.var_status.set(
             f"Loaded {info.path.name} ({info.display_width}×{info.display_height}, "
             f"{_format_size(info.file_size)}){restored_note}"
         )
+        self._schedule_gui_preload(self.current_index)
 
-    def _update_info_card(self, info: DngInfo | None) -> None:
+    def _update_info_card(
+        self,
+        info: DngInfo | None,
+        next_output_name: str | None = None,
+    ) -> None:
         for child in self.hdr_badge_frame.winfo_children():
             child.destroy()
 
@@ -973,14 +1111,30 @@ class DngCropApp:
                 style="CardMuted.TLabel",
             ).pack(anchor="w")
 
-        self._update_next_name_preview()
+        if next_output_name is not None:
+            self.var_next_name.set(f"Next save: {self.output_dir.name}/{next_output_name}")
+        else:
+            self._update_next_name_preview()
 
     def _update_next_name_preview(self) -> None:
         if self.current_info is None:
             self.var_next_name.set("Next output: —")
             return
-        next_path = get_next_output_path(self.current_info.path, self.output_dir)
-        self.var_next_name.set(f"Next save: {self.output_dir.name}/{next_path.name}")
+        self._next_name_generation += 1
+        gen = self._next_name_generation
+        src_path = self.current_info.path
+        out_dir = self.output_dir
+
+        def worker() -> None:
+            next_name = get_next_output_path(src_path, out_dir).name
+
+            def apply() -> None:
+                if gen == self._next_name_generation and self.current_info is not None:
+                    self.var_next_name.set(f"Next save: {out_dir.name}/{next_name}")
+
+            self._ui_queue.put(apply)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_canvas_zoom_change(self, zoom: float) -> None:
         self.var_zoom.set(f"{int(round(zoom * 100))}%")
@@ -988,13 +1142,11 @@ class DngCropApp:
     def _on_canvas_crop_change(self, rect: CropRect | None, final: bool) -> None:
         self._sync_coord_vars(rect)
         if self.current_info is not None:
-            resolved = self.current_info.path.resolve()
+            resolved = self.current_info.path
             prev_had = self.remembered_crops.get(resolved) is not None
             self.remembered_crops[resolved] = rect
             if final and prev_had != (rect is not None):
-                self._rebuild_listbox()
-                if 0 <= self.current_index < len(self.files):
-                    self.file_listbox.selection_set(self.current_index)
+                self._update_listbox_row(resolved)
         if final and rect != self._last_committed_crop:
             self.undo_stack.append(self._last_committed_crop)
             if len(self.undo_stack) > 50:
@@ -1007,14 +1159,13 @@ class DngCropApp:
         prev = self.undo_stack.pop()
         self._last_committed_crop = prev
         if self.current_info is not None:
-            self.remembered_crops[self.current_info.path.resolve()] = prev
+            self.remembered_crops[self.current_info.path] = prev
         self.canvas.set_crop_rect(prev, emit=False)
         if prev is None or prev == self.canvas._pre_create_crop_snapshot:
             self.canvas.restore_pre_create_view_if_clean()
         self._sync_coord_vars(prev)
-        self._rebuild_listbox()
-        if 0 <= self.current_index < len(self.files):
-            self.file_listbox.selection_set(self.current_index)
+        if self.current_info is not None:
+            self._update_listbox_row(self.current_info.path)
         self.var_status.set("Undid last crop adjustment")
 
     def _sync_coord_vars(self, rect: CropRect | None) -> None:
@@ -1113,10 +1264,7 @@ class DngCropApp:
             result = job.result
             resolved = result.input_path.resolve()
             self.saved_counts[resolved] = self.saved_counts.get(resolved, 0) + 1
-            self._rebuild_listbox()
-            if 0 <= self.current_index < len(self.files):
-                self.file_listbox.selection_set(self.current_index)
-                self.file_listbox.see(self.current_index)
+            self._update_listbox_row(resolved)
             self._update_next_name_preview()
             hdr_note = (
                 f" | HDR: {', '.join(result.preserved_hdr_features[:2])}"
@@ -1146,6 +1294,9 @@ class DngCropApp:
             )
             if not confirm:
                 return
+        with self._loader_cond:
+            self._loader_stop = True
+            self._loader_cond.notify_all()
         self.save_queue.shutdown(wait=False)
         self.root.destroy()
 
